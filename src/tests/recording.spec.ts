@@ -12,6 +12,7 @@ import {
   ANDROID_RECORDING_BIT_RATE,
   finishRecordingAndClose,
   isInsideAllHook,
+  logPersistentDeviceNotRecorded,
   normalizeVideoMode,
   recordingOptions,
   RECORDING_TIME_LIMIT_SEC,
@@ -78,19 +79,26 @@ describe('shouldKeepVideo', () => {
 describe('recordingOptions', () => {
   test('Android caps the bit rate so the longest recording fits one base64 string', () => {
     expect(recordingOptions(Platform.ANDROID)).toEqual({
-      timeLimit: 900,
+      timeLimit: 600,
       forceRestart: true,
       bitRate: 1_500_000,
     });
     // The encoder overshoots its target (1.5 Mbps measured 2.35 Mbps while scrolling), so leave
     // room for 1.6x and still fit a full-length recording in one base64 string.
     const worstCaseBytes = ((ANDROID_RECORDING_BIT_RATE * 1.6) / 8) * RECORDING_TIME_LIMIT_SEC;
-    expect(Math.ceil((worstCaseBytes * 4) / 3)).toBeLessThan(constants.MAX_STRING_LENGTH * 0.8);
+    expect(Math.ceil((worstCaseBytes * 4) / 3)).toBeLessThan(constants.MAX_STRING_LENGTH * 0.5);
+  });
+
+  test('a full-length iOS recording of a worst-case screen still fits one base64 string', () => {
+    // iOS has no bit-rate option; a synthetic whole-screen-motion source at 1206x2622 measured
+    // 4.8 Mbps with the same filter, pixel format and codec.
+    const worstCaseBytes = (4_800_000 / 8) * RECORDING_TIME_LIMIT_SEC;
+    expect(Math.ceil((worstCaseBytes * 4) / 3)).toBeLessThan(constants.MAX_STRING_LENGTH);
   });
 
   test('iOS encodes browser-playable H.264 with even dimensions', () => {
     expect(recordingOptions(Platform.IOS)).toEqual({
-      timeLimit: 900,
+      timeLimit: 600,
       forceRestart: true,
       videoType: 'libx264',
       pixelFormat: 'yuv420p',
@@ -258,19 +266,44 @@ describe('startScreenRecording', () => {
     expect(await run(device, fakeTestInfo(), 'on')).toBeUndefined();
   });
 
-  test('warns once and stops trying after a start failure in the worker', async () => {
-    const warn = vi.mocked(console.log);
-    const failing = fakeDevice({
-      startScreenRecording: vi.fn().mockRejectedValue(new Error('ffmpeg not found')),
-    });
-    await run(failing, fakeTestInfo(), 'on');
-    const later = fakeDevice();
-    expect(await run(later, fakeTestInfo({ title: 'later' }), 'on')).toBeUndefined();
+  test('keeps trying after a start failure, and reports each failure once per worker', async () => {
+    const failing = () =>
+      fakeDevice({
+        startScreenRecording: vi.fn().mockRejectedValue(new Error('ffmpeg not found')),
+      });
+    await run(failing(), fakeTestInfo(), 'on');
+    await run(failing(), fakeTestInfo({ title: 'second' }), 'on');
 
-    expect(later.startScreenRecording).not.toHaveBeenCalled();
-    const warnings = warn.mock.calls.filter((args) => String(args[1]).includes('did not start'));
-    expect(warnings).toHaveLength(1);
-    expect(String(warnings[0]![1])).toContain('ffmpeg not found');
+    // A temporary failure must not cost later tests their video.
+    const recovered = fakeDevice();
+    const testInfo = fakeTestInfo({ title: 'recovered' });
+    await (await run(recovered, testInfo, 'on'))!.finish();
+    expect(recovered.startScreenRecording).toHaveBeenCalledTimes(1);
+    expect(testInfo.attachments).toHaveLength(1);
+
+    // A different failure is new information, so it is reported too.
+    await run(
+      fakeDevice({ startScreenRecording: vi.fn().mockRejectedValue(new Error('adb timed out')) }),
+      fakeTestInfo({ title: 'third' }),
+      'on',
+    );
+    const warnings = vi
+      .mocked(console.log)
+      .mock.calls.map((args) => String(args[1]))
+      .filter((message) => message.includes('did not start'));
+    expect(warnings).toHaveLength(2);
+    expect(warnings[0]).toContain('ffmpeg not found');
+    expect(warnings[1]).toContain('adb timed out');
+  });
+
+  test('numbers the file instead of replacing a video already in the folder', async () => {
+    fs.writeFileSync(path.join(outputDir, 'video.mp4'), 'the test video');
+    const testInfo = fakeTestInfo();
+    await (await run(fakeDevice(), testInfo, 'on'))!.finish();
+    expect(fs.readFileSync(path.join(outputDir, 'video.mp4'), 'utf8')).toBe('the test video');
+    expect(testInfo.attachments).toEqual([
+      { name: 'video', path: path.join(outputDir, 'video-1.mp4'), contentType: 'video/mp4' },
+    ]);
   });
 
   test('attaches nothing when the output folder cannot be created', async () => {
@@ -362,5 +395,27 @@ describe('Device screen recording', () => {
     expect(client.startRecordingScreen).toHaveBeenCalledWith(options);
     expect(await device.stopScreenRecording()).toBe('dmlkZW8=');
     expect(client.stopRecordingScreen).toHaveBeenCalledWith();
+  });
+});
+
+describe('logPersistentDeviceNotRecorded', () => {
+  beforeEach(() => {
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  test('says so on a local provider with video on', () => {
+    expect(logPersistentDeviceNotRecorded('retain-on-failure', 'emulator')).toBe(true);
+    expect(String(vi.mocked(console.log).mock.calls[0]![1])).toContain('persistentDevice');
+  });
+
+  test('stays quiet with video off or on a cloud provider', () => {
+    expect(logPersistentDeviceNotRecorded(undefined, 'emulator')).toBe(false);
+    expect(logPersistentDeviceNotRecorded('off', 'local-device')).toBe(false);
+    expect(logPersistentDeviceNotRecorded('on', 'browserstack')).toBe(false);
+    expect(console.log).not.toHaveBeenCalled();
   });
 });

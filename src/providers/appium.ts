@@ -4,8 +4,6 @@ import net from 'net';
 import path from 'path';
 import { promisify } from 'util';
 
-import ffmpegInstaller from '@ffmpeg-installer/ffmpeg';
-
 import { logger } from '../logger';
 import { errorMessage, getLatestBuildToolsVersions } from '../utils';
 
@@ -124,21 +122,53 @@ function forwardLines(prefix: string, data: Buffer, log: (...args: any[]) => voi
 }
 
 /**
- * `PATH` for the Appium server with the ffmpeg bundled by `@ffmpeg-installer/ffmpeg` appended.
- * Both drivers look ffmpeg up on `PATH` for screen recording (XCUITest always, uiautomator2 to
- * join recordings longer than 180 s). Appended rather than prepended so an ffmpeg the user
- * installed wins.
+ * Where `@ffmpeg-installer/ffmpeg` put its binary, or `undefined` when it cannot say. The package
+ * throws (a string) when it is loaded on a platform it has no binary for, or when its per-platform
+ * optional package was not installed (`--omit=optional`), so it is loaded here, when an Appium
+ * server starts, rather than whenever `@tulip/appwright` is imported.
  */
-export function pathWithBundledFfmpeg(
-  currentPath: string | undefined,
-  ffmpegPath: string = ffmpegInstaller.path,
-): string {
-  const ffmpegDir = path.dirname(ffmpegPath);
-  const entries = (currentPath ?? '').split(path.delimiter).filter((entry) => entry.length > 0);
-  if (entries.includes(ffmpegDir)) {
-    return entries.join(path.delimiter);
+export function bundledFfmpegPath(): string | undefined {
+  try {
+    return (require('@ffmpeg-installer/ffmpeg') as { path: string }).path;
+  } catch (error) {
+    logger.warn(
+      `The bundled ffmpeg is not available (${errorMessage(error)}); screen recording needs ` +
+        'ffmpeg on PATH.',
+    );
+    return undefined;
   }
-  return [...entries, ffmpegDir].join(path.delimiter);
+}
+
+/**
+ * `currentPath` with the folder of `ffmpegPath` appended. Both drivers look ffmpeg up on `PATH`
+ * for screen recording (XCUITest always, uiautomator2 to join recordings longer than 180 s).
+ * Appended rather than prepended so an ffmpeg the user installed wins. Entries are kept as they
+ * are, empty ones included (on POSIX an empty entry means the current folder).
+ */
+export function pathWithBundledFfmpeg(currentPath: string, ffmpegPath: string): string {
+  const ffmpegDir = path.dirname(ffmpegPath);
+  if (currentPath.split(path.delimiter).includes(ffmpegDir)) {
+    return currentPath;
+  }
+  return currentPath === '' ? ffmpegDir : `${currentPath}${path.delimiter}${ffmpegDir}`;
+}
+
+/**
+ * The Appium server's environment: `env` with the bundled ffmpeg's folder appended to its `PATH`.
+ * Windows spells the key `Path`, so whichever key `env` has is reused; adding a second would leave
+ * the child with both. Returned unchanged when there is no bundled ffmpeg, or no `PATH` at all
+ * (then the system's default search path applies, which setting `PATH` would replace).
+ */
+export function appiumEnv(
+  env: NodeJS.ProcessEnv,
+  ffmpegPath: string | undefined,
+): NodeJS.ProcessEnv {
+  const pathKey = Object.keys(env).find((key) => key.toUpperCase() === 'PATH');
+  const currentPath = pathKey === undefined ? undefined : env[pathKey];
+  if (!ffmpegPath || pathKey === undefined || currentPath === undefined) {
+    return env;
+  }
+  return { ...env, [pathKey]: pathWithBundledFfmpeg(currentPath, ffmpegPath) };
 }
 
 /**
@@ -149,8 +179,6 @@ export function pathWithBundledFfmpeg(
 export async function startAppiumServer(port: number): Promise<ChildProcess> {
   return new Promise<ChildProcess>((resolve, reject) => {
     let settled = false;
-    // Windows spells it `Path`; adding a second `PATH` key would leave the child with both.
-    const pathKey = Object.keys(process.env).find((key) => key.toUpperCase() === 'PATH') ?? 'PATH';
     // https://github.com/appium/appium-uiautomator2-driver?tab=readme-ov-file#automatic-discovery-of-compatible-chromedriver
     const { command, args } = appiumCommand([
       '--port',
@@ -159,7 +187,7 @@ export async function startAppiumServer(port: number): Promise<ChildProcess> {
     ]);
     const appiumProcess = spawn(command, args, {
       stdio: 'pipe',
-      env: { ...process.env, [pathKey]: pathWithBundledFfmpeg(process.env[pathKey]) },
+      env: appiumEnv(process.env, bundledFfmpegPath()),
     });
     trackedAppiumProcess = appiumProcess;
     registerExitGuard();

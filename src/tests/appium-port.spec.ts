@@ -6,6 +6,8 @@ import { afterEach, describe, expect, test } from 'vitest';
 
 import {
   AppiumPortInUseError,
+  appiumEnv,
+  bundledFfmpegPath,
   findFreePort,
   pathWithBundledFfmpeg,
   startAppiumServerOnFreePort,
@@ -105,11 +107,41 @@ describe('pathWithBundledFfmpeg', () => {
     expect(pathWithBundledFfmpeg(current, ffmpeg)).toBe(current);
   });
 
-  test('works without a PATH', () => {
-    expect(pathWithBundledFfmpeg(undefined, ffmpeg)).toBe(ffmpegDir);
+  test('works with an empty PATH', () => {
+    expect(pathWithBundledFfmpeg('', ffmpeg)).toBe(ffmpegDir);
   });
 
-  test('defaults to the ffmpeg shipped with appwright', () => {
-    expect(pathWithBundledFfmpeg('')).toBe(path.dirname(ffmpegInstaller.path));
+  test('keeps empty entries, which mean the current folder on POSIX', () => {
+    const current = ['', bin, ''].join(path.delimiter);
+    expect(pathWithBundledFfmpeg(current, ffmpeg)).toBe(
+      ['', bin, '', ffmpegDir].join(path.delimiter),
+    );
+  });
+});
+
+describe('appiumEnv', () => {
+  const ffmpeg = path.join(path.sep, 'pkg', '@ffmpeg-installer', 'win32-x64', 'ffmpeg');
+  const ffmpegDir = path.dirname(ffmpeg);
+  const bin = path.join(path.sep, 'usr', 'bin');
+
+  test('reuses a Windows-style `Path` key instead of adding `PATH`', () => {
+    const env = appiumEnv({ Path: bin, HOME: '/home/me' }, ffmpeg);
+    expect(env).toEqual({ Path: [bin, ffmpegDir].join(path.delimiter), HOME: '/home/me' });
+  });
+
+  test('leaves an environment with no PATH as it is', () => {
+    const original = { HOME: '/home/me' };
+    expect(appiumEnv(original, ffmpeg)).toBe(original);
+  });
+
+  test('leaves the environment as it is when there is no bundled ffmpeg', () => {
+    const original = { PATH: bin };
+    expect(appiumEnv(original, undefined)).toBe(original);
+  });
+});
+
+describe('bundledFfmpegPath', () => {
+  test('is the binary shipped with @ffmpeg-installer/ffmpeg', () => {
+    expect(bundledFfmpegPath()).toBe(ffmpegInstaller.path);
   });
 });

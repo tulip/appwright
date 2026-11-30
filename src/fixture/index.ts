@@ -13,6 +13,7 @@ import {
 import { TimeoutError } from '../types/errors';
 import { WebView } from '../webView';
 import { useDevice } from './device';
+import { logPersistentDeviceNotRecorded } from './recording';
 import { WorkerInfoStore } from './workerInfo';
 
 type TestLevelFixtures = {
@@ -54,7 +55,7 @@ export const test = base.extend<TestLevelFixtures, WorkerLevelFixtures>({
     await use(webView);
   },
   persistentDevice: [
-    async ({}, use, workerInfo) => {
+    async ({ video }, use, workerInfo) => {
       const { project, workerIndex, parallelIndex } = workerInfo;
       const beforeSession = new Date();
       const deviceProvider = createDeviceProvider(project, parallelIndex);
@@ -64,6 +65,7 @@ export const test = base.extend<TestLevelFixtures, WorkerLevelFixtures>({
         throw new Error('Worker must have a sessionId.');
       }
       const providerName = (project as FullProject<AppwrightConfig>).use.device?.provider;
+      logPersistentDeviceNotRecorded(video, providerName);
       const afterSession = new Date();
       const workerInfoStore = new WorkerInfoStore();
       await workerInfoStore.saveWorkerStartTime(

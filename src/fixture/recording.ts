@@ -7,21 +7,26 @@ import type { Device } from '../device';
 import { logger } from '../logger';
 import { providerRecordsVideo } from '../providers';
 import { Platform } from '../types';
+import { errorMessage } from '../utils';
 
 /**
- * Longest recording appwright asks for, in seconds; a test that runs longer keeps the first 15
+ * Longest recording appwright asks for, in seconds; a test that runs longer keeps the first 10
  * minutes. The drivers allow more (uiautomator2 1800 s, XCUITest 4200 s), but the video comes back
- * as one base64 string, which Node caps at 536,870,888 characters (about 384 MiB of video). A
- * recording past that cannot be returned at all, so the length is kept well inside it.
+ * as one base64 string, which Node caps at 536,870,888 characters (about 384 MiB of video), and the
+ * shared Appium server briefly holds about three copies of that string while it logs and sends the
+ * response. So the length is kept well inside the limit for both platforms (see the bit rates below).
  */
-export const RECORDING_TIME_LIMIT_SEC = 900;
+export const RECORDING_TIME_LIMIT_SEC = 600;
 
 /**
  * Android `screenrecord` bit rate, in bits per second. Its own default goes up to 20 Mbps on recent
  * Android versions, which would pass the base64 limit after a few minutes of a moving screen. The
  * encoder overshoots its target: a minute of constant scrolling at 1.5 Mbps measured 2.35 Mbps,
- * which over the full time limit is about 265 MB. Text stayed sharp at 1080x2424. iOS has no
- * bit-rate option, and its 10 fps H.264 stream ran at about 0.6 Mbps.
+ * about 176 MB over the full time limit. Text stayed sharp at 1080x2424.
+ *
+ * iOS has no bit-rate option. Its 10 fps H.264 stream measured about 0.6 Mbps on an app; a
+ * synthetic worst case (the whole 1206x2622 screen in motion) measured 4.8 Mbps, about 360 MB over
+ * the full time limit, which still fits.
  */
 export const ANDROID_RECORDING_BIT_RATE = 1_500_000;
 
@@ -64,8 +69,10 @@ export function shouldKeepVideo(
  *   `mjpeg` codec does not play in browsers, so encode H.264 in yuv420p, which needs even
  *   dimensions.
  *
- * `forceRestart` skips the driver's attempt to stop an earlier recording first; every session
- * starts with none.
+ * `forceRestart` skips the driver's attempt to stop an earlier recording of this session first;
+ * every session starts with none. Whatever it is set to, uiautomator2 also kills every
+ * `screenrecord` process on the device when a recording starts, including one started outside
+ * Appium.
  */
 export function recordingOptions(platform: Platform): Record<string, unknown> {
   const common = { timeLimit: RECORDING_TIME_LIMIT_SEC, forceRestart: true };
@@ -87,7 +94,9 @@ export function recordingOptions(platform: Platform): Record<string, unknown> {
  * test's instance, so it is not excluded.
  *
  * Playwright has no public API for this; `_currentHookType()` is internal (present in 1.58). If a
- * later version drops it, hooks are recorded again rather than tests going unrecorded.
+ * later version drops it, hooks are recorded again rather than tests going unrecorded. A hook's
+ * fixture borrows a neighbouring test's `testInfo` (the last test's, for `afterAll`), so its video
+ * would then sit next to that test's as `video-1.mp4` rather than replace it.
  */
 export function isInsideAllHook(testInfo: TestInfo): boolean {
   const currentHookType = (testInfo as unknown as { _currentHookType?: () => string | undefined })
@@ -100,12 +109,12 @@ export function isInsideAllHook(testInfo: TestInfo): boolean {
 }
 
 /**
- * Why the first recording in this worker failed to start, if one did. A start failure is almost
- * always permanent for the run (no ffmpeg, an ffmpeg without libx264, an emulator below API 27), so
- * later tests skip recording instead of failing to start it and warning every time. Retries run in
- * a new worker, which tries again.
+ * Start failures this worker has already warned about. Every test still tries to record, since a
+ * failure can be temporary (a slow emulator, a busy WebDriverAgent) and Playwright keeps a worker
+ * through passing tests; but a failure that repeats on every test (no ffmpeg, an emulator below
+ * API 27) is reported once per worker, not once per test.
  */
-let startFailure: string | undefined;
+const reportedStartFailures = new Set<string>();
 
 /** Whether this worker has logged that hooks are not recorded. */
 let loggedHookSkip = false;
@@ -118,9 +127,9 @@ export type ScreenRecording = {
 /**
  * Starts recording the device screen for one test when Playwright's `video` option asks for it.
  * Returns `undefined` when nothing is recorded: the mode is off for this attempt, the provider
- * records its own video, the fixture belongs to a `beforeAll` / `afterAll` hook, or an earlier
- * recording in this worker failed to start. A recording that fails to start or stop is logged and
- * the test carries on without a video.
+ * records its own video, the fixture belongs to a `beforeAll` / `afterAll` hook, or the recording
+ * failed to start. A recording that fails to start or stop is logged and the test carries on
+ * without a video.
  */
 export async function startScreenRecording(
   device: Device,
@@ -147,17 +156,17 @@ export async function startScreenRecording(
     }
     return undefined;
   }
-  if (startFailure !== undefined) {
-    return undefined;
-  }
   try {
     await device.startScreenRecording(recordingOptions(device.getPlatform()));
   } catch (error) {
-    startFailure = errorMessage(error);
-    logger.warn(
-      `Screen recording did not start for "${testInfo.title}", so this worker records no more ` +
-        `tests and they run without a video. ${startFailure}`,
-    );
+    const reason = errorMessage(error);
+    if (!reportedStartFailures.has(reason)) {
+      reportedStartFailures.add(reason);
+      logger.warn(
+        `Screen recording did not start for "${testInfo.title}", which runs without a video. ` +
+          `Later tests in this worker still try; this failure is not reported again. ${reason}`,
+      );
+    }
     return undefined;
   }
 
@@ -181,8 +190,7 @@ export async function startScreenRecording(
       }
       let videoPath: string;
       try {
-        // `outputPath` creates the test's output folder, so it can throw too.
-        videoPath = testInfo.outputPath('video.mp4');
+        videoPath = freeVideoPath(testInfo);
         fs.mkdirSync(path.dirname(videoPath), { recursive: true });
         fs.writeFileSync(videoPath, Buffer.from(base64, 'base64'));
       } catch (error) {
@@ -194,6 +202,41 @@ export async function startScreenRecording(
       testInfo.attachments.push({ name: 'video', path: videoPath, contentType: 'video/mp4' });
     },
   };
+}
+
+/**
+ * `video.mp4` in the test's output folder, or `video-1.mp4`, `video-2.mp4`… if a recording is
+ * already there, as Playwright numbers its own browser videos. `outputPath` creates the folder, so
+ * it can throw.
+ */
+function freeVideoPath(testInfo: TestInfo): string {
+  for (let n = 0; ; n++) {
+    const candidate = testInfo.outputPath(n === 0 ? 'video.mp4' : `video-${n}.mp4`);
+    if (!fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+}
+
+/**
+ * Says once, from the worker-scoped `persistentDevice` fixture, that its tests are not recorded on
+ * a local provider even though `video` is set. Returns whether it logged.
+ */
+export function logPersistentDeviceNotRecorded(
+  video: PlaywrightWorkerOptions['video'] | undefined,
+  providerName: string | undefined,
+): boolean {
+  if (normalizeVideoMode(video) === 'off') {
+    return false;
+  }
+  if (providerName && providerRecordsVideo(providerName)) {
+    return false;
+  }
+  logger.log(
+    '`video` is set, but tests that use `persistentDevice` are not recorded on local devices and ' +
+      'emulators; only tests that use `device` are.',
+  );
+  return true;
 }
 
 /**
@@ -212,8 +255,4 @@ export async function finishRecordingAndClose(
   } finally {
     await device.close();
   }
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
