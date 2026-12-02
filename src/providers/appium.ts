@@ -85,7 +85,7 @@ function resolveAppium(): string {
       logger.error(errorMessage(error));
       throw error;
     }
-    logger.log(`Using Appium from ${path.dirname(appiumEntry)}`);
+    logger.log(`Using Appium from ${appiumEntry}`);
   }
   return appiumEntry;
 }
@@ -196,6 +196,25 @@ function forwardLines(prefix: string, data: Buffer, log: (...args: any[]) => voi
 }
 
 /**
+ * Feeds a stream's output to `inspect` line by line, so a marker split across two `data` chunks
+ * is still seen whole. The unterminated tail is inspected as well, so a last line without a
+ * newline is not held back; `inspect` must tolerate seeing a growing tail more than once.
+ */
+export function lineInspector(inspect: (text: string) => void): (chunk: string) => void {
+  let tail = '';
+  return (chunk) => {
+    const lines = (tail + chunk).split('\n');
+    tail = lines.pop()!;
+    for (const line of lines) {
+      inspect(line);
+    }
+    if (tail) {
+      inspect(tail);
+    }
+  };
+}
+
+/**
  * Spawns one Appium server on `port` and resolves with the child process once the REST
  * listener is up. Rejects on EADDRINUSE, spawn errors, or if the process exits before it is ready.
  * Never passes `--session-override` (it would delete every other live session on a new session).
@@ -257,13 +276,15 @@ export async function startAppiumServer(port: number): Promise<ChildProcess> {
       }
     }
 
+    const inspectStdout = lineInspector(inspectOutput);
+    const inspectStderr = lineInspector(inspectOutput);
     appiumProcess.stdout?.on('data', (data: Buffer) => {
       forwardLines('[Appium]', data, logger.log.bind(logger));
-      inspectOutput(data.toString());
+      inspectStdout(data.toString());
     });
     appiumProcess.stderr?.on('data', (data: Buffer) => {
       forwardLines('[Appium]', data, logger.warn.bind(logger));
-      inspectOutput(data.toString());
+      inspectStderr(data.toString());
     });
 
     appiumProcess.on('error', (error) => {
@@ -375,9 +396,11 @@ function extractJsonObject(raw: string): Record<string, unknown> {
  */
 export async function ensureDriverInstalled(driver: 'uiautomator2' | 'xcuitest'): Promise<void> {
   let installed: Record<string, unknown> = {};
+  // Resolved outside the try, so a missing Appium fails here once instead of reading as a
+  // `driver list` failure followed by the same error from the install.
+  const list = appiumCommand(['driver', 'list', '--installed', '--json']);
   try {
-    const { command, args } = appiumCommand(['driver', 'list', '--installed', '--json']);
-    const { stdout } = await execFilePromise(command, args);
+    const { stdout } = await execFilePromise(list.command, list.args);
     installed = extractJsonObject(stdout);
   } catch (error: any) {
     logger.warn(

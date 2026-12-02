@@ -31,6 +31,7 @@ import {
   AppiumPortInUseError,
   classifyAppiumOutput,
   killAppiumOnExit,
+  lineInspector,
   resolveAppiumEntry,
   startAppiumServer,
 } from '../providers/appium';
@@ -171,8 +172,30 @@ test('the exit guard kills a server still shutting down after a delivered SIGTER
 
 test('the exit guard leaves a server that already exited alone', async () => {
   const proc = await startReady();
+  // Node sets exitCode/signalCode before it emits 'exit', which is what clears the tracked server.
+  proc.signalCode = 'SIGTERM';
+  killAppiumOnExit();
+  proc.signalCode = null;
   proc.exitCode = 0;
-  proc.emit('exit', 0, null);
   killAppiumOnExit();
   expect(proc.kill).not.toHaveBeenCalled();
+  proc.emit('exit', 0, null);
+});
+
+test('a ready line split across two output chunks is still recognised', async () => {
+  const started = startAppiumServer(4723);
+  const proc = lastSpawned();
+  const cut = READY.indexOf('listener') + 3;
+  proc.stdout.emit('data', Buffer.from(`[Appium] Welcome\n${READY.slice(0, cut)}`));
+  proc.stdout.emit('data', Buffer.from(`${READY.slice(cut)}\n`));
+  await expect(started).resolves.toBe(proc);
+  proc.emit('exit', 0, null);
+});
+
+test('lineInspector passes whole lines and the unterminated tail', () => {
+  const seen: string[] = [];
+  const feed = lineInspector((text) => seen.push(text));
+  feed('one\ntw');
+  feed('o\nthree');
+  expect(seen).toEqual(['one', 'tw', 'two', 'three']);
 });
