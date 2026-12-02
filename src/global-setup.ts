@@ -51,7 +51,6 @@ async function globalSetup(config: FullConfig<AppwrightConfig>) {
 
   // One Appium server is shared by every local project selected for this run.
   let appiumProcess: ChildProcess | undefined;
-  let usedEmulatorProvider = false;
 
   const teardown = async () => {
     if (appiumProcess) {
@@ -61,12 +60,11 @@ async function globalSetup(config: FullConfig<AppwrightConfig>) {
         logger.error(`Failed to stop Appium server: ${error?.message ?? error}`);
       }
     }
-    if (usedEmulatorProvider) {
-      try {
-        await shutdownBootedEmulators();
-      } catch (error: any) {
-        logger.error(`Failed to shut down emulators: ${error?.message ?? error}`);
-      }
+    // Acts only on devices this process booted, so it is a no-op when none were.
+    try {
+      await shutdownBootedEmulators();
+    } catch (error: any) {
+      logger.error(`Failed to shut down emulators: ${error?.message ?? error}`);
     }
   };
 
@@ -94,10 +92,6 @@ async function globalSetup(config: FullConfig<AppwrightConfig>) {
       if (!isLocalProvider) {
         continue;
       }
-      if (providerName === 'emulator') {
-        usedEmulatorProvider = true;
-      }
-
       const platform = project.use.platform;
       await ensureDriverInstalled(platform === Platform.ANDROID ? 'uiautomator2' : 'xcuitest');
 

@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({
   appiumProcess: { pid: 4242 },
   assertWorkersFitDevices: vi.fn(),
+  providerGlobalSetup: vi.fn(async () => {}),
   ensureDriverInstalled: vi.fn(async () => {}),
   startAppiumServerOnFreePort: vi.fn(),
   stopAppiumServer: vi.fn(async () => {}),
@@ -10,7 +11,7 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock('../providers', () => ({
-  createDeviceProvider: () => ({ globalSetup: async () => {} }),
+  createDeviceProvider: () => ({ globalSetup: mocks.providerGlobalSetup }),
 }));
 vi.mock('../providers/appium', () => ({
   ensureDriverInstalled: mocks.ensureDriverInstalled,
@@ -46,6 +47,7 @@ const config: any = {
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.assertWorkersFitDevices.mockReset();
+  mocks.providerGlobalSetup.mockReset();
   mocks.startAppiumServerOnFreePort.mockResolvedValue({
     process: mocks.appiumProcess,
     port: 4723,
@@ -77,5 +79,24 @@ test('a successful setup leaves Appium running until the returned teardown', asy
   expect(process.env.APPWRIGHT_APPIUM_PORT).toBe('4723');
   await teardown();
   expect(mocks.stopAppiumServer).toHaveBeenCalledWith(mocks.appiumProcess);
+  expect(mocks.shutdownBootedEmulators).toHaveBeenCalledTimes(1);
+});
+
+test('Appium failing to start is not stopped, but booted emulators are, and the error is rethrown', async () => {
+  mocks.startAppiumServerOnFreePort.mockRejectedValue(new Error('Appium did not start'));
+
+  await expect(globalSetup(config)).rejects.toThrow('Appium did not start');
+  expect(mocks.stopAppiumServer).not.toHaveBeenCalled();
+  expect(mocks.shutdownBootedEmulators).toHaveBeenCalledTimes(1);
+  expect(process.env.APPWRIGHT_APPIUM_PORT).toBeUndefined();
+});
+
+test('a failure before any Appium start rethrows without starting or stopping Appium', async () => {
+  mocks.providerGlobalSetup.mockRejectedValueOnce(new Error('AVD "NoSuchAvd" not found'));
+
+  await expect(globalSetup(config)).rejects.toThrow('AVD "NoSuchAvd" not found');
+  expect(mocks.startAppiumServerOnFreePort).not.toHaveBeenCalled();
+  expect(mocks.stopAppiumServer).not.toHaveBeenCalled();
+  // Always called; it only shuts down devices this process booted, so here it is a no-op.
   expect(mocks.shutdownBootedEmulators).toHaveBeenCalledTimes(1);
 });

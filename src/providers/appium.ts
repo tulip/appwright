@@ -1,4 +1,5 @@
 import { ChildProcess, exec, execFile, spawn } from 'child_process';
+import { existsSync, readFileSync } from 'fs';
 import fs from 'fs/promises';
 import net from 'net';
 import path from 'path';
@@ -28,20 +29,61 @@ export class AppiumPortInUseError extends Error {
   }
 }
 
-let appiumEntry: string | undefined;
+/**
+ * Folder of the first `node_modules/appium` found walking up from `from`, checked on disk.
+ * Deliberately not `require.resolve`: with `paths` it also searches Node's global folders
+ * (`NODE_PATH`, `~/.node_modules`, …) before the next path, and it throws instead of moving on
+ * when a package's `exports` map hides `package.json`.
+ */
+export function findAppiumPackage(from: string): string | undefined {
+  let dir = path.resolve(from);
+  for (;;) {
+    const candidate = path.join(dir, 'node_modules', 'appium');
+    if (existsSync(path.join(candidate, 'package.json'))) {
+      return candidate;
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) {
+      return undefined;
+    }
+    dir = parent;
+  }
+}
 
 /**
- * Appium's CLI entry point: the project's own `appium` when it has one, so a pinned version and
- * the drivers installed for it keep working, else appwright's. Found by module resolution rather
- * than `npx appium`, which finds it only when the install hoists Appium's bin into the project's
- * node_modules/.bin.
+ * Appium's CLI entry point (`bin.appium` in its package.json): the project's own `appium` when
+ * one is installed at or above `cwd`, so a pinned version and the drivers installed for it keep
+ * working, else appwright's. Found on disk rather than with `npx appium`, which finds it only when
+ * the install hoists Appium's bin into the project's node_modules/.bin, and whose `npm exec`
+ * wrapper does not pass SIGKILL on to Appium.
  */
+export function resolveAppiumEntry(
+  cwd: string = process.cwd(),
+  ownDir: string = __dirname,
+): string {
+  const packageDir = findAppiumPackage(cwd) ?? findAppiumPackage(ownDir);
+  if (!packageDir) {
+    throw new Error(
+      `Appium: could not find node_modules/appium above ${cwd} or appwright's install (${ownDir}). ` +
+        'Reinstall dependencies so the appium package is present.',
+    );
+  }
+  const { bin } = JSON.parse(readFileSync(path.join(packageDir, 'package.json'), 'utf8')) as {
+    bin?: string | Record<string, string>;
+  };
+  const entry = typeof bin === 'string' ? bin : (bin?.appium ?? 'index.js');
+  return path.resolve(packageDir, entry);
+}
+
+let appiumEntry: string | undefined;
+
 function resolveAppium(): string {
   if (appiumEntry === undefined) {
     try {
-      appiumEntry = require.resolve('appium', { paths: [process.cwd()] });
-    } catch {
-      appiumEntry = require.resolve('appium');
+      appiumEntry = resolveAppiumEntry();
+    } catch (error) {
+      logger.error(errorMessage(error));
+      throw error;
     }
     logger.log(`Using Appium from ${path.dirname(appiumEntry)}`);
   }
@@ -57,34 +99,32 @@ function appiumCommand(args: string[]): { command: string; args: string[] } {
 let trackedAppiumProcess: ChildProcess | undefined;
 let exitGuardRegistered = false;
 
+/**
+ * The `process.on('exit')` guard: SIGKILLs the tracked Appium server if it is still running.
+ * Exported only so tests can call it directly.
+ *
+ * It acts when the process exits before teardown stopped Appium, or during `stopAppiumServer`'s
+ * SIGTERM grace (for example a second Ctrl+C forcing Playwright out while Appium shuts down).
+ * `proc.killed` is set by any delivered signal, so it does not mean Appium is gone. An 'exit'
+ * listener cannot wait, so this always kills: the port is freed, but an Appium still shutting
+ * down does not get to delete its sessions, and WDA's xcodebuild, or chromedriver and adb
+ * forwards, can outlive it.
+ */
+export function killAppiumOnExit() {
+  const proc = trackedAppiumProcess;
+  if (proc && proc.exitCode === null && proc.signalCode === null) {
+    logger.log('Main process exiting. Killing Appium server...');
+    // Reaches Appium itself because it is spawned directly (see resolveAppiumEntry).
+    proc.kill('SIGKILL');
+  }
+}
+
 function registerExitGuard() {
   if (exitGuardRegistered) {
     return;
   }
   exitGuardRegistered = true;
-  process.on('exit', () => {
-    const proc = trackedAppiumProcess;
-    // `proc.killed` only means a signal was delivered, not that the process is gone: a server
-    // that ignored teardown's SIGTERM still has to be killed here.
-    if (proc && proc.exitCode === null && proc.signalCode === null) {
-      logger.log('Main process exiting. Killing Appium server...');
-      // An 'exit' listener cannot wait for a graceful shutdown. SIGKILL reaches Appium itself
-      // because it is spawned directly (see startAppiumServer), so its port is freed.
-      proc.kill('SIGKILL');
-    }
-  });
-}
-
-/**
- * Absolute path of the Appium CLI entry point (`bin.appium` in its package.json). Looks in
- * `searchPaths` in order: by default the working directory first, which finds the same Appium
- * `npx appium` (and so `ensureDriverInstalled`) uses, then appwright's own dependency.
- */
-export function resolveAppiumEntry(searchPaths: string[] = [process.cwd(), __dirname]): string {
-  const packageJsonPath = require.resolve('appium/package.json', { paths: searchPaths });
-  const { bin } = require(packageJsonPath) as { bin?: string | Record<string, string> };
-  const entry = typeof bin === 'string' ? bin : (bin?.appium ?? 'index.js');
-  return path.resolve(path.dirname(packageJsonPath), entry);
+  process.on('exit', killAppiumOnExit);
 }
 
 /**
@@ -159,19 +199,17 @@ function forwardLines(prefix: string, data: Buffer, log: (...args: any[]) => voi
  * Spawns one Appium server on `port` and resolves with the child process once the REST
  * listener is up. Rejects on EADDRINUSE, spawn errors, or if the process exits before it is ready.
  * Never passes `--session-override` (it would delete every other live session on a new session).
- *
- * Appium's entry point is run with this Node binary rather than through `npx appium`: `npx` is an
- * `npm exec` wrapper that does not forward SIGKILL, so killing it left Appium listening on its port.
  */
 export async function startAppiumServer(port: number): Promise<ChildProcess> {
+  // https://github.com/appium/appium-uiautomator2-driver?tab=readme-ov-file#automatic-discovery-of-compatible-chromedriver
+  // Resolved before spawning so that a missing Appium rejects with a logged, readable error.
+  const { command, args } = appiumCommand([
+    '--port',
+    String(port),
+    '--allow-insecure=uiautomator2:chromedriver_autodownload',
+  ]);
   return new Promise<ChildProcess>((resolve, reject) => {
     let settled = false;
-    // https://github.com/appium/appium-uiautomator2-driver?tab=readme-ov-file#automatic-discovery-of-compatible-chromedriver
-    const { command, args } = appiumCommand([
-      '--port',
-      String(port),
-      '--allow-insecure=uiautomator2:chromedriver_autodownload',
-    ]);
     const appiumProcess = spawn(command, args, {
       stdio: 'pipe',
     });

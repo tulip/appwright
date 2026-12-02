@@ -30,14 +30,12 @@ vi.mock('child_process', async (importOriginal) => {
 import {
   AppiumPortInUseError,
   classifyAppiumOutput,
+  killAppiumOnExit,
   resolveAppiumEntry,
   startAppiumServer,
 } from '../providers/appium';
 
 const READY = '[Appium] Appium REST http interface listener started on http://0.0.0.0:4723';
-
-/** Exit listeners present before appium.ts registered its guard (on the first start). */
-const exitListenersBefore = new Set(process.listeners('exit'));
 
 const tempDirs: string[] = [];
 
@@ -46,6 +44,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   for (const dir of tempDirs.splice(0)) {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -61,14 +60,31 @@ function lastSpawned(): EventEmitter & {
   return spawned[spawned.length - 1];
 }
 
-/** A project dir whose node_modules/appium declares `bin`, as an installed Appium would. */
-function fakeProject(bin: unknown): string {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'appwright-appium-')));
-  tempDirs.push(root);
+function tempDir(prefix: string): string {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+  tempDirs.push(dir);
+  return dir;
+}
+
+/** A project dir whose node_modules/appium has this package.json, as an installed Appium would. */
+function fakeProject(packageJson: Record<string, unknown>): string {
+  const root = tempDir('appwright-appium-');
   const pkgDir = path.join(root, 'node_modules', 'appium');
   fs.mkdirSync(pkgDir, { recursive: true });
-  fs.writeFileSync(path.join(pkgDir, 'package.json'), JSON.stringify({ name: 'appium', bin }));
+  fs.writeFileSync(
+    path.join(pkgDir, 'package.json'),
+    JSON.stringify({ name: 'appium', ...packageJson }),
+  );
   return root;
+}
+
+/** Starts a server against a fake child and emits the ready line. */
+async function startReady() {
+  const started = startAppiumServer(4723);
+  const proc = lastSpawned() as any;
+  proc.stdout.emit('data', Buffer.from(READY));
+  await started;
+  return proc;
 }
 
 test('classifyAppiumOutput recognises the port clash and the ready line', () => {
@@ -80,23 +96,30 @@ test('classifyAppiumOutput recognises the port clash and the ready line', () => 
   expect(classifyAppiumOutput('[Appium] Welcome to Appium v3.2.0')).toBeUndefined();
 });
 
-test('resolveAppiumEntry prefers the Appium installed where the run starts, like npx', () => {
-  const project = fakeProject({ appium: 'cli.js' });
-  expect(resolveAppiumEntry([project, __dirname])).toBe(
+test('resolveAppiumEntry prefers the Appium installed at or above the working directory', () => {
+  const project = fakeProject({ bin: { appium: 'cli.js' } });
+  const nested = path.join(project, 'e2e', 'tests');
+  fs.mkdirSync(nested, { recursive: true });
+  expect(resolveAppiumEntry(nested, __dirname)).toBe(
     path.join(project, 'node_modules', 'appium', 'cli.js'),
   );
 });
 
-test('resolveAppiumEntry accepts a string bin and falls back to the next search path', () => {
-  const project = fakeProject('bin/appium.js');
-  expect(resolveAppiumEntry([project])).toBe(
+test('resolveAppiumEntry accepts a string bin and ignores an exports map', () => {
+  const project = fakeProject({ bin: 'bin/appium.js', exports: { '.': './index.js' } });
+  expect(resolveAppiumEntry(project, __dirname)).toBe(
     path.join(project, 'node_modules', 'appium', 'bin', 'appium.js'),
   );
-  const empty = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'appwright-empty-')));
-  tempDirs.push(empty);
-  const own = resolveAppiumEntry([empty, __dirname]);
+});
+
+test("resolveAppiumEntry falls back to appwright's own Appium, then says what is missing", () => {
+  const empty = tempDir('appwright-empty-');
+  const own = resolveAppiumEntry(empty, __dirname);
   expect(path.basename(own)).toBe('index.js');
   expect(fs.existsSync(own)).toBe(true);
+  expect(() => resolveAppiumEntry(empty, tempDir('appwright-own-'))).toThrow(
+    /could not find node_modules\/appium/,
+  );
 });
 
 test('spawns Appium with this Node binary, not through npx, so signals reach it', async () => {
@@ -117,27 +140,39 @@ test('a port clash before the server is ready rejects and kills the process', as
   expect(proc.kill).toHaveBeenCalledWith('SIGKILL');
 });
 
-test('output after the server is ready never kills the running server', async () => {
+test('a server that never becomes ready is SIGKILLed after the startup timeout', async () => {
+  vi.useFakeTimers();
   const started = startAppiumServer(4723);
+  const rejected = expect(started).rejects.toThrow('did not start within 60 s on port 4723');
   const proc = lastSpawned();
-  proc.stdout.emit('data', Buffer.from(READY));
-  await started;
+  vi.advanceTimersByTime(59_999);
+  expect(proc.kill).not.toHaveBeenCalled();
+  vi.advanceTimersByTime(1);
+  await rejected;
+  expect(proc.kill).toHaveBeenCalledWith('SIGKILL');
+});
+
+test('output after the server is ready never kills the running server', async () => {
+  const proc = await startReady();
   proc.stderr.emit('data', Buffer.from('[Chromedriver] listen EADDRINUSE: address already in use'));
   proc.stdout.emit('data', Buffer.from('The requested port may already be in use'));
   expect(proc.kill).not.toHaveBeenCalled();
+  proc.emit('exit', 0, null);
 });
 
-test('the exit guard kills a server that ignored SIGTERM', async () => {
-  const started = startAppiumServer(4723);
-  const proc = lastSpawned() as any;
-  proc.stdout.emit('data', Buffer.from(READY));
-  await started;
-  const guards = process.listeners('exit').filter((listener) => !exitListenersBefore.has(listener));
-  expect(guards).toHaveLength(1);
+test('the exit guard kills a server still shutting down after a delivered SIGTERM', async () => {
+  const proc = await startReady();
   // A delivered SIGTERM sets `killed` while the process may still be running.
   proc.killed = true;
-  guards[0]!(0);
+  killAppiumOnExit();
   expect(proc.kill).toHaveBeenCalledWith('SIGKILL');
   proc.emit('exit', null, 'SIGKILL');
-  process.off('exit', guards[0]!);
+});
+
+test('the exit guard leaves a server that already exited alone', async () => {
+  const proc = await startReady();
+  proc.exitCode = 0;
+  proc.emit('exit', 0, null);
+  killAppiumOnExit();
+  expect(proc.kill).not.toHaveBeenCalled();
 });

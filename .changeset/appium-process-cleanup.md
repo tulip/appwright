@@ -2,8 +2,10 @@
 '@tulip/appwright': patch
 ---
 
-The shared Appium server is now started as `node <appium>/index.js` instead of `npx appium`. `npx` does not pass SIGKILL on to Appium, so a run that was killed, timed out during startup or hit a port clash left Appium listening on its port. Appium is resolved from the working directory first, as `npx` did, then from appwright's own dependency.
+Appium is found on disk: the project's own `node_modules/appium` at or above the working directory, else appwright's. Node's global folders (`NODE_PATH`, `~/.node_modules`) are not searched, and a package `exports` map does not get in the way. The server and the driver commands run Appium's `bin.appium` with the current Node rather than through `npx`, so the startup-timeout, port-clash and exit-guard kills reach Appium itself and free its port. If no Appium is found, the error says where it looked.
 
-Once the server is up, its output no longer decides anything: a later `EADDRINUSE` line (for example from a session's chromedriver) used to kill the running shared server. The exit guard also kills a server that is still running after teardown's SIGTERM.
+Once the server is up, its output is only logged. Before, a later `EADDRINUSE` line, for example from a session's chromedriver, killed the running shared server.
 
-If global setup fails after Appium started or an emulator booted (for example a later `--project` failing the workers check), both are stopped before the error is reported; previously they kept running.
+On exit, a still-running Appium is now SIGKILLed even after it was sent SIGTERM, for example a second Ctrl+C during teardown's 5 s grace. That frees the port, but Appium does not get to delete its sessions, so WebDriverAgent's `xcodebuild` or chromedriver can outlive it.
+
+If global setup fails after Appium started or an emulator booted, for example a later `--project` failing validation, both are now stopped before the error is reported. Before, they kept running.
