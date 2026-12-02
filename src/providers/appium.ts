@@ -1,4 +1,5 @@
 import { ChildProcess, exec, execFile, spawn } from 'child_process';
+import { existsSync, readFileSync } from 'fs';
 import fs from 'fs/promises';
 import net from 'net';
 import path from 'path';
@@ -28,22 +29,63 @@ export class AppiumPortInUseError extends Error {
   }
 }
 
-let appiumEntry: string | undefined;
+/**
+ * Folder of the first `node_modules/appium` found walking up from `from`, checked on disk.
+ * Deliberately not `require.resolve`: with `paths` it also searches Node's global folders
+ * (`NODE_PATH`, `~/.node_modules`, …) before the next path, and it throws instead of moving on
+ * when a package's `exports` map hides `package.json`.
+ */
+export function findAppiumPackage(from: string): string | undefined {
+  let dir = path.resolve(from);
+  for (;;) {
+    const candidate = path.join(dir, 'node_modules', 'appium');
+    if (existsSync(path.join(candidate, 'package.json'))) {
+      return candidate;
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) {
+      return undefined;
+    }
+    dir = parent;
+  }
+}
 
 /**
- * Appium's CLI entry point: the project's own `appium` when it has one, so a pinned version and
- * the drivers installed for it keep working, else appwright's. Found by module resolution rather
- * than `npx appium`, which finds it only when the install hoists Appium's bin into the project's
- * node_modules/.bin.
+ * Appium's CLI entry point (`bin.appium` in its package.json): the project's own `appium` when
+ * one is installed at or above `cwd`, so a pinned version and the drivers installed for it keep
+ * working, else appwright's. Found on disk rather than with `npx appium`, which finds it only when
+ * the install hoists Appium's bin into the project's node_modules/.bin, and whose `npm exec`
+ * wrapper does not pass SIGKILL on to Appium.
  */
+export function resolveAppiumEntry(
+  cwd: string = process.cwd(),
+  ownDir: string = __dirname,
+): string {
+  const packageDir = findAppiumPackage(cwd) ?? findAppiumPackage(ownDir);
+  if (!packageDir) {
+    throw new Error(
+      `Appium: could not find node_modules/appium above ${cwd} or appwright's install (${ownDir}). ` +
+        'Reinstall dependencies so the appium package is present.',
+    );
+  }
+  const { bin } = JSON.parse(readFileSync(path.join(packageDir, 'package.json'), 'utf8')) as {
+    bin?: string | Record<string, string>;
+  };
+  const entry = typeof bin === 'string' ? bin : (bin?.appium ?? 'index.js');
+  return path.resolve(packageDir, entry);
+}
+
+let appiumEntry: string | undefined;
+
 function resolveAppium(): string {
   if (appiumEntry === undefined) {
     try {
-      appiumEntry = require.resolve('appium', { paths: [process.cwd()] });
-    } catch {
-      appiumEntry = require.resolve('appium');
+      appiumEntry = resolveAppiumEntry();
+    } catch (error) {
+      logger.error(errorMessage(error));
+      throw error;
     }
-    logger.log(`Using Appium from ${path.dirname(appiumEntry)}`);
+    logger.log(`Using Appium from ${appiumEntry}`);
   }
   return appiumEntry;
 }
@@ -57,18 +99,50 @@ function appiumCommand(args: string[]): { command: string; args: string[] } {
 let trackedAppiumProcess: ChildProcess | undefined;
 let exitGuardRegistered = false;
 
+/**
+ * The `process.on('exit')` guard: SIGKILLs the tracked Appium server if it is still running.
+ * Exported only so tests can call it directly.
+ *
+ * It acts when the process exits before teardown stopped Appium, or during `stopAppiumServer`'s
+ * SIGTERM grace (for example a second Ctrl+C forcing Playwright out while Appium shuts down).
+ * `proc.killed` is set by any delivered signal, so it does not mean Appium is gone. An 'exit'
+ * listener cannot wait, so this always kills: the port is freed, but an Appium still shutting
+ * down does not get to delete its sessions, and WDA's xcodebuild, or chromedriver and adb
+ * forwards, can outlive it.
+ */
+export function killAppiumOnExit() {
+  const proc = trackedAppiumProcess;
+  if (proc && proc.exitCode === null && proc.signalCode === null) {
+    logger.log('Main process exiting. Killing Appium server...');
+    // Reaches Appium itself because it is spawned directly (see resolveAppiumEntry).
+    proc.kill('SIGKILL');
+  }
+}
+
 function registerExitGuard() {
   if (exitGuardRegistered) {
     return;
   }
   exitGuardRegistered = true;
-  process.on('exit', () => {
-    const proc = trackedAppiumProcess;
-    if (proc && proc.exitCode === null && !proc.killed) {
-      logger.log('Main process exiting. Killing Appium server...');
-      proc.kill('SIGKILL');
-    }
-  });
+  process.on('exit', killAppiumOnExit);
+}
+
+/**
+ * What a chunk of Appium output means for startup: the port was taken, the server is ready, or
+ * neither. Matches on Appium's log text, so a change to those messages turns a port clash into
+ * the startup timeout and a missed ready line into the same timeout.
+ */
+export function classifyAppiumOutput(output: string): 'port-in-use' | 'ready' | undefined {
+  if (
+    output.includes('EADDRINUSE') ||
+    output.includes('The requested port may already be in use')
+  ) {
+    return 'port-in-use';
+  }
+  if (output.includes(APPIUM_READY_MARKER)) {
+    return 'ready';
+  }
+  return undefined;
 }
 
 function listenOn(port: number): Promise<number> {
@@ -122,19 +196,39 @@ function forwardLines(prefix: string, data: Buffer, log: (...args: any[]) => voi
 }
 
 /**
+ * Feeds a stream's output to `inspect` line by line, so a marker split across two `data` chunks
+ * is still seen whole. The unterminated tail is inspected as well, so a last line without a
+ * newline is not held back; `inspect` must tolerate seeing a growing tail more than once.
+ */
+export function lineInspector(inspect: (text: string) => void): (chunk: string) => void {
+  let tail = '';
+  return (chunk) => {
+    const lines = (tail + chunk).split('\n');
+    tail = lines.pop()!;
+    for (const line of lines) {
+      inspect(line);
+    }
+    if (tail) {
+      inspect(tail);
+    }
+  };
+}
+
+/**
  * Spawns one Appium server on `port` and resolves with the child process once the REST
  * listener is up. Rejects on EADDRINUSE, spawn errors, or if the process exits before it is ready.
  * Never passes `--session-override` (it would delete every other live session on a new session).
  */
 export async function startAppiumServer(port: number): Promise<ChildProcess> {
+  // https://github.com/appium/appium-uiautomator2-driver?tab=readme-ov-file#automatic-discovery-of-compatible-chromedriver
+  // Resolved before spawning so that a missing Appium rejects with a logged, readable error.
+  const { command, args } = appiumCommand([
+    '--port',
+    String(port),
+    '--allow-insecure=uiautomator2:chromedriver_autodownload',
+  ]);
   return new Promise<ChildProcess>((resolve, reject) => {
     let settled = false;
-    // https://github.com/appium/appium-uiautomator2-driver?tab=readme-ov-file#automatic-discovery-of-compatible-chromedriver
-    const { command, args } = appiumCommand([
-      '--port',
-      String(port),
-      '--allow-insecure=uiautomator2:chromedriver_autodownload',
-    ]);
     const appiumProcess = spawn(command, args, {
       stdio: 'pipe',
     });
@@ -168,26 +262,29 @@ export async function startAppiumServer(port: number): Promise<ChildProcess> {
     }
 
     function inspectOutput(output: string) {
-      if (
-        output.includes('EADDRINUSE') ||
-        output.includes('The requested port may already be in use')
-      ) {
-        fail(new AppiumPortInUseError(port));
-        appiumProcess.kill('SIGKILL');
+      // Once started (or failed), later output is only logged: a session's own EADDRINUSE
+      // (chromedriver, a forwarded port) must not kill the running shared server.
+      if (settled) {
         return;
       }
-      if (output.includes(APPIUM_READY_MARKER)) {
+      const state = classifyAppiumOutput(output);
+      if (state === 'port-in-use') {
+        fail(new AppiumPortInUseError(port));
+        appiumProcess.kill('SIGKILL');
+      } else if (state === 'ready') {
         succeed();
       }
     }
 
+    const inspectStdout = lineInspector(inspectOutput);
+    const inspectStderr = lineInspector(inspectOutput);
     appiumProcess.stdout?.on('data', (data: Buffer) => {
       forwardLines('[Appium]', data, logger.log.bind(logger));
-      inspectOutput(data.toString());
+      inspectStdout(data.toString());
     });
     appiumProcess.stderr?.on('data', (data: Buffer) => {
       forwardLines('[Appium]', data, logger.warn.bind(logger));
-      inspectOutput(data.toString());
+      inspectStderr(data.toString());
     });
 
     appiumProcess.on('error', (error) => {
@@ -299,9 +396,11 @@ function extractJsonObject(raw: string): Record<string, unknown> {
  */
 export async function ensureDriverInstalled(driver: 'uiautomator2' | 'xcuitest'): Promise<void> {
   let installed: Record<string, unknown> = {};
+  // Resolved outside the try, so a missing Appium fails here once instead of reading as a
+  // `driver list` failure followed by the same error from the install.
+  const list = appiumCommand(['driver', 'list', '--installed', '--json']);
   try {
-    const { command, args } = appiumCommand(['driver', 'list', '--installed', '--json']);
-    const { stdout } = await execFilePromise(command, args);
+    const { stdout } = await execFilePromise(list.command, list.args);
     installed = extractJsonObject(stdout);
   } catch (error: any) {
     logger.warn(
