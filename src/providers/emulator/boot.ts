@@ -118,6 +118,10 @@ export async function ensureEmulatorsBooted(
 ): Promise<void> {
   const offline: DeviceEntry[] = [];
   for (const entry of entries) {
+    if (bootedByUs.has(entry.udid)) {
+      // Booted earlier in this run for another project that shares the pool; still ours to shut down.
+      continue;
+    }
     if (await isDeviceOnline(platform, entry.udid)) {
       logger.log(`Device "${entry.udid}" is already online; it will be left running afterwards.`);
     } else {
