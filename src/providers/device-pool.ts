@@ -141,17 +141,33 @@ export function leaseKeysFor(
   return keys;
 }
 
+/** Who holds a lease key: another run (waiting can help), or another project of this run (it can't). */
+export type LeaseHolder = { description: string; sameRun: boolean };
+
+/** `project "a"` or `projects "a", "b"`, for messages about a group of projects. */
+export function describeProjects(names: readonly string[]): string {
+  const quoted = names.map((name) => `"${name}"`).join(', ');
+  return names.length === 1 ? `project ${quoted}` : `projects ${quoted}`;
+}
+
+function capitalize(text: string): string {
+  return `${text.charAt(0).toUpperCase()}${text.slice(1)}`;
+}
+
 /**
- * Chooses the entries a project leases, given a snapshot of availability and current holders.
- * Pure: `holderOf` returns who holds a lease key (another run, or another project of this run).
+ * Chooses the entries a project (or a group of projects sharing one pool) leases, given a snapshot
+ * of availability and current holders. Pure: `holderOf` returns who holds a lease key.
  */
 export function planSelection(options: {
   project: PoolProject;
   availability: Map<string, Availability>;
-  holderOf: (key: string) => string | undefined;
+  holderOf: (key: string) => LeaseHolder | undefined;
   pinned?: string;
+  /** Every project that shares this pool, for messages. Defaults to `[project.name]`. */
+  projectNames?: readonly string[];
 }): DeviceEntry[] {
   const { project, availability, holderOf, pinned } = options;
+  const projectNames = options.projectNames ?? [project.name];
   const holderOfEntry = (entry: DeviceEntry) =>
     leaseKeysFor(project.kind, entry, availability.get(entry.udid))
       .map(holderOf)
@@ -164,8 +180,8 @@ export function planSelection(options: {
     const holder = holderOfEntry(entry);
     if (holder) {
       throw new DeviceSelectionError(
-        `--device "${pinned}": ${describeEntry(entry, status)} is in use by ${holder}.`,
-        true,
+        `--device "${pinned}": ${describeEntry(entry, status)} is in use by ${holder.description}.`,
+        !holder.sameRun,
       );
     }
     if (!status?.usable) {
@@ -184,8 +200,9 @@ export function planSelection(options: {
     const status = availability.get(entry.udid);
     const holder = holderOfEntry(entry);
     if (holder) {
-      busy = true;
-      problems.push(`  - ${describeEntry(entry, status)}: in use by ${holder}`);
+      // Only a device another run holds is worth waiting for; this run never releases its own.
+      busy ||= !holder.sameRun;
+      problems.push(`  - ${describeEntry(entry, status)}: in use by ${holder.description}`);
     } else if (!status?.usable) {
       problems.push(`  - ${describeEntry(entry, status)}: ${status?.reason ?? 'unknown state'}`);
     } else if (selected.length < project.count) {
@@ -193,9 +210,11 @@ export function planSelection(options: {
     }
   }
   if (selected.length < project.count) {
+    const subject = describeProjects(projectNames);
     throw new DeviceSelectionError(
-      `Project "${project.name}" needs ${project.count} device(s) but only ${selected.length} ` +
-        `of ${project.pool.length} in its pool can be used:\n${problems.join('\n')}\n` +
+      `${capitalize(subject)} ${projectNames.length === 1 ? 'needs' : 'need'} ` +
+        `${project.count} device(s) but only ${selected.length} ` +
+        `of ${project.pool.length} in the pool can be used:\n${problems.join('\n')}\n` +
         'Free a device, add entries to `device.devices`, lower `workers`' +
         (busy ? ', or wait for one with `--wait-for-device <seconds>`.' : '.'),
       busy,
@@ -232,10 +251,49 @@ export class RunLeases {
   }
 }
 
+/** Selected projects that draw from the same device pool, and so share one set of leases. */
+type PoolGroup = {
+  projects: PoolProject[];
+  /** The first project's pool and kind, with the largest `count` of the group. */
+  pool: PoolProject;
+};
+
+/**
+ * Groups projects whose pools list the same devices (same kind, same udids in any order).
+ *
+ * Playwright's worker slots (`parallelIndex`) span the whole run, not one project: two workers
+ * running at the same time never share a slot, whatever their projects. So projects that share a
+ * pool can share the run's devices too, slot by slot, exactly as they did before leases existed.
+ * Projects with overlapping but different pools can't: slot 0 of one and slot 1 of the other might
+ * pick the same device and run at once, so they lease separately and never share a device.
+ * Projects without a pool (legacy auto-pick) each get their own group.
+ */
+export function groupByPool(projects: readonly PoolProject[]): PoolGroup[] {
+  const groups = new Map<string, PoolGroup>();
+  projects.forEach((project, index) => {
+    const key =
+      project.pool.length === 0
+        ? `legacy:${index}`
+        : `${project.kind}:${project.pool
+            .map((entry) => entry.udid)
+            .sort()
+            .join('\n')}`;
+    const group = groups.get(key);
+    if (!group) {
+      groups.set(key, { projects: [project], pool: { ...project } });
+    } else {
+      group.projects.push(project);
+      group.pool.count = Math.max(group.pool.count, project.count);
+    }
+  });
+  return [...groups.values()];
+}
+
 /**
  * Leases devices and port slots for every selected local project, all or nothing, before anything
- * boots. With `pinned`, the single selected project gets exactly that device. Retries while every
- * failure is a busy device and `waitSeconds` has not run out.
+ * boots. Projects that share a pool share its leases (see {@link groupByPool}). With `pinned`, the
+ * selected projects (which must share one pool) get exactly that device. Retries while every
+ * failure is a device another run holds and `waitSeconds` has not run out.
  */
 export async function leaseRunDevices(
   projects: PoolProject[],
@@ -254,25 +312,29 @@ export async function leaseRunDevices(
   const probe = options.probe ?? probeAvailability;
   const sleep = options.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
   const { pinned } = options;
+  const groups = groupByPool(projects);
 
   if (pinned !== undefined) {
-    if (projects.length !== 1) {
+    const withoutPool = projects.filter((project) => project.pool.length === 0);
+    if (withoutPool.length > 0) {
       throw new DeviceSelectionError(
-        `--device pins one device, but ${projects.length} local projects are selected ` +
-          `(${projects.map((project) => project.name).join(', ')}). Select one with --project.`,
+        `--device needs a device pool, but ${describeProjects(
+          withoutPool.map((project) => project.name),
+        )} configures no \`device.udid\` or \`device.devices\`.`,
       );
     }
-    const project = projects[0]!;
-    if (project.pool.length === 0) {
+    if (groups.length !== 1) {
       throw new DeviceSelectionError(
-        `--device needs a device pool, but project "${project.name}" configures no ` +
-          '`device.udid` or `device.devices`.',
+        `--device pins one device, but the selected local projects use ${groups.length} ` +
+          `different device pools (${groups
+            .map((group) => group.projects.map((project) => project.name).join(' + '))
+            .join('; ')}). Select projects that share one pool with --project.`,
       );
     }
     if (options.workers > 1) {
       throw new DeviceSelectionError(
         `--device pins the run to one device, but \`workers\` is ${options.workers}. ` +
-          'Pass --workers 1.',
+          'Drop --workers (appwright then runs one worker) or pass --workers 1.',
       );
     }
   }
@@ -290,13 +352,13 @@ export async function leaseRunDevices(
   const deadline = Date.now() + Math.max(0, options.waitSeconds ?? 0) * 1000;
   let announcedWait = false;
   for (;;) {
-    const availability = new Map<string, Map<string, Availability>>();
-    for (const project of projects) {
-      availability.set(project.name, await probe(project.kind, project.pool));
+    const availability = new Map<PoolGroup, Map<string, Availability>>();
+    for (const group of groups) {
+      availability.set(group, await probe(group.pool.kind, group.pool.pool));
     }
     const busyPortSlots = await findBusyPortSlots(options.portInUse);
     try {
-      return acquire(store, projects, availability, busyPortSlots, options.runName, pinned);
+      return acquire(store, groups, availability, busyPortSlots, options.runName, pinned);
     } catch (error) {
       if (!(error instanceof DeviceSelectionError) || !error.retriable || Date.now() >= deadline) {
         throw error;
@@ -315,21 +377,21 @@ export async function leaseRunDevices(
 
 function acquire(
   store: LeaseStore,
-  projects: PoolProject[],
-  availability: Map<string, Map<string, Availability>>,
+  groups: PoolGroup[],
+  availability: Map<PoolGroup, Map<string, Availability>>,
   busyPortSlots: Set<number>,
   runName: string,
   pinned: string | undefined,
 ): RunLeases {
   return store.withMutex(() => {
     const takenBy = new Map<string, string>();
-    const holderOf = (key: string): string | undefined => {
+    const holderOf = (key: string): LeaseHolder | undefined => {
       const ours = takenBy.get(key);
       if (ours) {
-        return ours;
+        return { description: ours, sameRun: true };
       }
       const record: LeaseRecord | undefined = store.read(key);
-      return record ? describeHolder(record) : undefined;
+      return record ? { description: describeHolder(record), sameRun: false } : undefined;
     };
     const nextPortSlot = (): number => {
       for (let slot = 0; slot < MAX_PORT_SLOTS; slot++) {
@@ -345,32 +407,36 @@ function acquire(
       );
     };
 
-    const plan: Array<{ project: string; keys: string[] }> = [];
+    const plan: Array<{ projects: string; keys: string[] }> = [];
     const byProject: Record<string, LeasedDevice[]> = {};
-    for (const project of projects) {
-      const projectAvailability = availability.get(project.name)!;
+    for (const group of groups) {
+      const { pool } = group;
+      const names = group.projects.map((project) => project.name);
+      const groupAvailability = availability.get(group)!;
       const leased: LeasedDevice[] = [];
-      const take = (keys: string[]) => {
-        for (const key of keys) {
-          takenBy.set(key, `project "${project.name}" of this run`);
+      const keys: string[] = [];
+      const take = (taken: string[]) => {
+        for (const key of taken) {
+          takenBy.set(key, `${describeProjects(names)} of this run`);
         }
-        plan.push({ project: project.name, keys });
+        keys.push(...taken);
       };
 
-      if (project.pool.length === 0) {
+      if (pool.pool.length === 0) {
         const portSlot = nextPortSlot();
         take([portSlotLeaseKey(portSlot)]);
         leased.push({ portSlot });
       } else {
         const entries = planSelection({
-          project,
-          availability: projectAvailability,
+          project: pool,
+          availability: groupAvailability,
           holderOf,
           pinned,
+          projectNames: names,
         });
         for (const entry of entries) {
-          const status = projectAvailability.get(entry.udid);
-          take(leaseKeysFor(project.kind, entry, status));
+          const status = groupAvailability.get(entry.udid);
+          take(leaseKeysFor(pool.kind, entry, status));
           const portSlot = nextPortSlot();
           take([portSlotLeaseKey(portSlot)]);
           leased.push({
@@ -378,58 +444,114 @@ function acquire(
             ...((status?.avd ?? entry.avd) && { avd: status?.avd ?? entry.avd }),
             ...((entry.name ?? status?.name) && { name: entry.name ?? status?.name }),
             portSlot,
-            online: status?.state === 'online',
           });
         }
       }
-      byProject[project.name] = leased;
+      // Every project of the group drives the same devices; slot n is never busy in two at once.
+      for (const name of names) {
+        byProject[name] = leased;
+      }
+      plan.push({ projects: names.join(', '), keys });
     }
 
+    // Write through `tryAcquire`, which re-checks every key under the (re-entrant) mutex. The plan
+    // above was made under the same mutex, so this cannot fail unless the plan itself is wrong;
+    // if it does, undo what was written so the run holds nothing.
     const startedAt = new Date().toISOString();
-    const keys: string[] = [];
-    for (const { project, keys: projectKeys } of plan) {
+    const written: string[] = [];
+    for (const { projects, keys } of plan) {
       const owner: LeaseOwner = {
         pid: process.pid,
         runName,
-        project,
+        project: projects,
         cwd: process.cwd(),
         startedAt,
       };
-      for (const key of projectKeys) {
-        store.write(key, owner);
-        keys.push(key);
+      const result = store.tryAcquire(keys, owner);
+      if (!result.ok) {
+        store.release(written);
+        throw new DeviceSelectionError(
+          `Could not lease ${result.held.map((record) => record.key).join(', ')}: held by ` +
+            `${result.held.map(describeHolder).join('; ')}.`,
+          true,
+        );
       }
+      written.push(...keys);
     }
-    for (const [project, devices] of Object.entries(byProject)) {
+    for (const group of groups) {
+      const devices = byProject[group.projects[0]!.name]!;
       const described = devices.map((device) =>
         device.udid
           ? `${device.udid}${device.name ? ` (${device.name})` : ''} [port slot ${device.portSlot}]`
           : `auto-picked device [port slot ${device.portSlot}]`,
       );
-      logger.log(`Project "${project}" leased ${described.join(', ')}.`);
+      const subject = describeProjects(group.projects.map((project) => project.name));
+      logger.log(`${capitalize(subject)} leased ${described.join(', ')}.`);
     }
-    return new RunLeases(byProject, keys, store);
+    return new RunLeases(byProject, written, store);
   });
 }
+
+/** How long a signal handler waits for `shutdown` before releasing the leases and exiting anyway. */
+export const SIGNAL_SHUTDOWN_TIMEOUT_MS = 30_000;
 
 /**
  * Releases the run's leases however the process ends: on `exit`, and on SIGINT/SIGTERM/SIGHUP when
  * nothing else handles the signal (Playwright handles SIGINT itself and runs global teardown, which
  * releases them after shutting devices down; `exit` stays as the backstop). Returns an uninstaller.
+ *
+ * On a signal it handles, it first runs `shutdown` (stop Appium, shut down the emulators this run
+ * booted), for at most `shutdownTimeoutMs`, so nothing this run started outlives it with no owner.
+ * A second signal while that runs is ignored; `kill -9` skips everything and leaves stale leases
+ * for the next run to reclaim.
  */
-export function releaseOnExit(leases: RunLeases): () => void {
+export function releaseOnExit(
+  leases: RunLeases,
+  options: {
+    shutdown?: () => Promise<void>;
+    shutdownTimeoutMs?: number;
+    exit?: (code: number) => void;
+  } = {},
+): () => void {
+  const {
+    shutdown,
+    shutdownTimeoutMs = SIGNAL_SHUTDOWN_TIMEOUT_MS,
+    exit = (code: number) => process.exit(code),
+  } = options;
   const onExit = () => leases.release();
   const signals: Array<[NodeJS.Signals, number]> = [
     ['SIGINT', 130],
     ['SIGTERM', 143],
     ['SIGHUP', 129],
   ];
+  let exiting = false;
   const handlers = signals.map(([signal, code]) => {
-    const handler = () => {
-      if (process.listenerCount(signal) === 1) {
-        leases.release();
-        process.exit(code);
+    const handler = async () => {
+      if (exiting || process.listenerCount(signal) !== 1) {
+        return;
       }
+      exiting = true;
+      if (shutdown) {
+        logger.log(`Received ${signal}; stopping Appium and devices this run booted...`);
+        let timer: NodeJS.Timeout | undefined;
+        await Promise.race([
+          shutdown().catch((error: any) =>
+            logger.error(`Shutdown after ${signal} failed: ${error?.message ?? error}`),
+          ),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(() => {
+              logger.error(
+                `Shutdown after ${signal} did not finish within ${shutdownTimeoutMs / 1000} s; ` +
+                  'exiting anyway.',
+              );
+              resolve();
+            }, shutdownTimeoutMs);
+          }),
+        ]);
+        clearTimeout(timer);
+      }
+      leases.release();
+      exit(code);
     };
     process.on(signal, handler);
     return [signal, handler] as const;

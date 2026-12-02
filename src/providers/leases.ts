@@ -3,7 +3,14 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 
-/** Overrides the directory that holds lease files. Defaults to `<os.tmpdir()>/appwright-leases`. */
+/**
+ * Overrides the directory that holds lease files. Defaults to `<os.tmpdir()>/appwright-leases`.
+ *
+ * `os.tmpdir()` is `$TMPDIR`, which macOS sets per user (`/var/folders/...`), so by default only runs
+ * of the same user see each other's leases. Runs of several users on one Mac (say a CI agent
+ * account and a developer) coordinate only when they all point this at one directory every one of
+ * them can write to.
+ */
 export const LEASE_DIR_ENV = 'APPWRIGHT_LEASE_DIR';
 
 /** How long to wait for another process to leave the critical section before giving up. */
@@ -69,9 +76,10 @@ function sleepSync(ms: number) {
 /**
  * Cross-process leases on named resources (devices, AVDs, port slots), one JSON file per key.
  *
- * Every read-check-write runs inside a short host-wide mutex (an atomically created directory), so
- * two processes can never both see a key as free and take it. A lease whose pid is no longer alive
- * is stale and is reclaimed by the next process that wants the key.
+ * Every read-check-write runs inside a short mutex (an atomically created directory) in the lease
+ * directory, shared by every run that uses that directory, so two processes can never both see a
+ * key as free and take it. A lease whose pid is no longer alive is stale and is reclaimed by the
+ * next process that wants the key.
  *
  * Everything is synchronous so that leases can be released from a `process.on('exit')` handler.
  */
@@ -82,8 +90,22 @@ export class LeaseStore {
     this.dir = dir;
   }
 
-  /** Runs `fn` while holding the host-wide lease mutex. */
+  /** How many `withMutex` calls of this store are on the stack; the mutex is held while > 0. */
+  private mutexDepth = 0;
+
+  /**
+   * Runs `fn` while holding the lease mutex. Re-entrant: a nested call from inside `fn` (for example
+   * {@link tryAcquire} inside a larger selection) runs directly instead of waiting on itself.
+   */
   withMutex<T>(fn: () => T): T {
+    if (this.mutexDepth > 0) {
+      this.mutexDepth++;
+      try {
+        return fn();
+      } finally {
+        this.mutexDepth--;
+      }
+    }
     fs.mkdirSync(this.dir, { recursive: true });
     const mutexDir = path.join(this.dir, '.mutex');
     const deadline = Date.now() + MUTEX_TIMEOUT_MS;
@@ -97,7 +119,7 @@ export class LeaseStore {
         }
       }
       if (this.isMutexAbandoned(mutexDir)) {
-        fs.rmSync(mutexDir, { recursive: true, force: true });
+        this.breakAbandonedMutex(mutexDir);
         continue;
       }
       if (Date.now() >= deadline) {
@@ -108,11 +130,42 @@ export class LeaseStore {
       }
       sleepSync(MUTEX_POLL_MS);
     }
+    this.mutexDepth = 1;
     try {
       fs.writeFileSync(path.join(mutexDir, 'owner'), String(process.pid));
       return fn();
     } finally {
+      this.mutexDepth = 0;
       fs.rmSync(mutexDir, { recursive: true, force: true });
+    }
+  }
+
+  /**
+   * Removes a mutex whose holder died, without racing other waiters. Two waiters can both see the
+   * same dead holder; if each simply deleted the mutex, the slower one could delete the fresh mutex
+   * the faster one has just taken, and both would enter. So breaking takes a second lock and
+   * re-checks under it: once a live process has re-taken the mutex, it is no longer abandoned and
+   * stays. A breaker lock left by a process that died mid-break is removed once it is old.
+   */
+  private breakAbandonedMutex(mutexDir: string) {
+    const breaker = `${mutexDir}.break`;
+    try {
+      fs.mkdirSync(breaker);
+    } catch (error: any) {
+      if (error?.code !== 'EEXIST') {
+        throw error;
+      }
+      if (this.ageMs(breaker) > ORPHANED_MUTEX_MS) {
+        fs.rmSync(breaker, { recursive: true, force: true });
+      }
+      return;
+    }
+    try {
+      if (this.isMutexAbandoned(mutexDir)) {
+        fs.rmSync(mutexDir, { recursive: true, force: true });
+      }
+    } finally {
+      fs.rmSync(breaker, { recursive: true, force: true });
     }
   }
 

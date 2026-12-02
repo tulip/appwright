@@ -167,17 +167,22 @@ device: {
 },
 ```
 
-Pin a run to one device of the pool with `--device <udid|name>` (or `APPWRIGHT_DEVICE`). The run
-exits with an error before anything boots if that device is not in the pool, not connected or
-bootable, or in use by another run. Add `--wait-for-device <seconds>` to wait for a busy device.
+A run holds `workers` devices of the pool for as long as it runs, so to run side by side, list
+more devices than `workers` (the default is 2) or pass a lower `--workers` to each run.
+
+Pin a run to one device of the pool with `--device <udid|name>` (or `APPWRIGHT_DEVICE`); the run
+then uses one worker. It exits with an error before anything boots if that device is not in the
+pool, not connected or bootable, or in use by another run. Add `--wait-for-device <seconds>` to
+wait for a busy device.
 
 ```sh
 npx appwright test --project android --device emulator-5556
 npx appwright test --project ios-local --device "QA iPhone" --wait-for-device 600
 ```
 
-Configs without `udid`/`devices` keep picking a device automatically, but such runs cannot reserve
-it. See [Concurrent runs and device leases](docs/config.md#concurrent-runs-and-device-leases).
+Leases are shared through `$TMPDIR`, which macOS keeps per user; set `APPWRIGHT_LEASE_DIR` to a
+shared directory when several accounts run on one Mac. Configs without `udid`/`devices` keep
+picking a device automatically, but such runs cannot reserve it. See [Concurrent runs and device leases](docs/config.md#concurrent-runs-and-device-leases).
 
 Every run writes its results into its own folders, `test-results/<run>` and
 `playwright-report/<run>`, so runs started side by side do not overwrite each other. Name a run

@@ -27,6 +27,11 @@ function hasConfigFlag(args: readonly string[]): boolean {
   );
 }
 
+/** Playwright's worker-count flag in any form: `--workers 2`, `--workers=2`, `-j 2`, `-j=2`, `-j2`. */
+function hasWorkersFlag(args: readonly string[]): boolean {
+  return args.some((arg) => /^(--workers|-j)(=|$)/.test(arg) || /^-j\d/.test(arg));
+}
+
 /**
  * Splits `--device <udid|name>` and `--wait-for-device <seconds>` out of the CLI arguments
  * (Playwright would reject them). The last occurrence of each wins.
@@ -75,6 +80,10 @@ export function extractDeviceArgs(argv: readonly string[]): {
  * - `--device <udid|name>` and `--wait-for-device <seconds>` are removed and passed on as
  *   `APPWRIGHT_DEVICE` / `APPWRIGHT_WAIT_FOR_DEVICE`; when absent, those variables already in the
  *   environment apply unchanged.
+ * - For `test` with a pinned device (`--device`, or `APPWRIGHT_DEVICE` in the environment) and no
+ *   `--workers`/`-j`, `--workers 1` is appended: one device drives one worker, and the config's
+ *   `workers` (2 by default) would otherwise make the run fail. An explicit `--workers` is kept,
+ *   so a conflicting value still fails in global setup with a clear message.
  * - `--config appwright.config.ts` is appended when no config flag is given.
  */
 export function prepareInvocation(
@@ -84,6 +93,10 @@ export function prepareInvocation(
   const { runName: fromFlag, rest: withoutRunName } = extractRunNameArg(argv);
   const { device, waitForDevice, rest } = extractDeviceArgs(withoutRunName);
   const pwArgs = [...rest];
+  const pinned = device ?? (env[DEVICE_ENV]?.trim() || undefined);
+  if (pinned !== undefined && pwArgs[0] === 'test' && !hasWorkersFlag(pwArgs)) {
+    pwArgs.push('--workers', '1');
+  }
   if (!hasConfigFlag(pwArgs)) {
     pwArgs.push('--config', DEFAULT_CONFIG_FILE);
   }

@@ -70,12 +70,42 @@ describe('prepareInvocation', () => {
 });
 
 describe('--device and --wait-for-device', () => {
+  test('a pinned device runs one worker unless --workers is given', () => {
+    const withoutWorkers = (args: string[], env: NodeJS.ProcessEnv = {}) =>
+      prepareInvocation(args, env).pwArgs;
+    expect(withoutWorkers(['test', '--device', 'X'])).toContain('--workers');
+    expect(withoutWorkers(['test'], { [DEVICE_ENV]: 'from-env' })).toEqual([
+      'test',
+      '--workers',
+      '1',
+      '--config',
+      DEFAULT_CONFIG_FILE,
+    ]);
+    for (const given of [['--workers', '2'], ['--workers=2'], ['-j', '2'], ['-j=2'], ['-j2']]) {
+      const pwArgs = withoutWorkers(['test', '--device', 'X', ...given]);
+      expect(pwArgs.filter((arg) => arg === '1')).toEqual([]);
+      expect(pwArgs).toEqual(['test', ...given, '--config', DEFAULT_CONFIG_FILE]);
+    }
+    expect(withoutWorkers(['test'], {})).toEqual(['test', '--config', DEFAULT_CONFIG_FILE]);
+    expect(withoutWorkers(['test'], { [DEVICE_ENV]: '  ' })).not.toContain('--workers');
+    // Only `test` takes --workers; other subcommands are left alone.
+    expect(withoutWorkers(['show-report'], { [DEVICE_ENV]: 'X' })).not.toContain('--workers');
+  });
+
   test('are stripped and passed on through the environment', () => {
     const result = prepareInvocation(
       ['test', '--project', 'android', '--device', 'emulator-5556', '--wait-for-device', '120'],
       {},
     );
-    expect(result.pwArgs).toEqual(['test', '--project', 'android', '--config', DEFAULT_CONFIG_FILE]);
+    expect(result.pwArgs).toEqual([
+      'test',
+      '--project',
+      'android',
+      '--workers',
+      '1',
+      '--config',
+      DEFAULT_CONFIG_FILE,
+    ]);
     expect(result.env[DEVICE_ENV]).toBe('emulator-5556');
     expect(result.env[WAIT_FOR_DEVICE_ENV]).toBe('120');
   });
@@ -84,7 +114,7 @@ describe('--device and --wait-for-device', () => {
     const result = prepareInvocation(['test', '--device=iPhone 17 Pro', '--wait-for-device=0'], {});
     expect(result.env[DEVICE_ENV]).toBe('iPhone 17 Pro');
     expect(result.env[WAIT_FOR_DEVICE_ENV]).toBe('0');
-    expect(result.pwArgs).toEqual(['test', '--config', DEFAULT_CONFIG_FILE]);
+    expect(result.pwArgs).toEqual(['test', '--workers', '1', '--config', DEFAULT_CONFIG_FILE]);
   });
 
   test('work alongside --run-name in any order', () => {
@@ -98,6 +128,8 @@ describe('--device and --wait-for-device', () => {
       'ios',
       '--grep',
       '@smoke',
+      '--workers',
+      '1',
       '--config',
       DEFAULT_CONFIG_FILE,
     ]);

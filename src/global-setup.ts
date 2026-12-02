@@ -60,6 +60,34 @@ export function parseWaitSeconds(raw: string | undefined): number {
   return seconds;
 }
 
+/**
+ * The projects selected with `--project`, plus every project Playwright will also run for them:
+ * their `dependencies` and `teardown` projects, transitively. Those run in the same worker slots,
+ * so they need devices (and, for the emulator provider, booted devices) just like the selected ones.
+ * Config order is kept.
+ */
+export function withDependencies<
+  P extends { name: string; dependencies?: string[]; teardown?: string },
+>(all: readonly P[], selectedNames: readonly string[]): P[] {
+  const byName = new Map(all.map((project) => [project.name, project]));
+  const wanted = new Set<string>();
+  const visit = (name: string) => {
+    const project = byName.get(name);
+    if (!project || wanted.has(name)) {
+      return;
+    }
+    wanted.add(name);
+    for (const dependency of project.dependencies ?? []) {
+      visit(dependency);
+    }
+    if (project.teardown) {
+      visit(project.teardown);
+    }
+  };
+  selectedNames.forEach(visit);
+  return all.filter((project) => wanted.has(project.name));
+}
+
 async function globalSetup(config: FullConfig<AppwrightConfig>) {
   const projects = parseProjectsFromArgv(process.argv);
 
@@ -73,7 +101,7 @@ async function globalSetup(config: FullConfig<AppwrightConfig>) {
 
   logRunLocation(config, projects);
 
-  const selected = config.projects.filter((project) => projects.includes(project.name));
+  const selected = withDependencies(config.projects, projects);
   const isLocal = (project: (typeof selected)[number]) => {
     const providerName = project.use.device?.provider;
     return !!providerName && LOCAL_PROVIDERS.includes(providerName);
@@ -100,6 +128,9 @@ async function globalSetup(config: FullConfig<AppwrightConfig>) {
         `the selected projects (${projects.join(', ')}) uses one.`,
     );
   }
+  // One Appium server is shared by every local project selected for this run.
+  let appiumProcess: ChildProcess | undefined;
+
   let leases: RunLeases | undefined;
   let stopReleasingOnExit: (() => void) | undefined;
   if (poolProjects.length > 0) {
@@ -109,15 +140,19 @@ async function globalSetup(config: FullConfig<AppwrightConfig>) {
       pinned,
       waitSeconds: parseWaitSeconds(process.env[WAIT_FOR_DEVICE_ENV]),
     });
-    stopReleasingOnExit = releaseOnExit(leases);
+    // On SIGTERM/SIGHUP, stop what this run started before the leases go, as teardown does.
+    stopReleasingOnExit = releaseOnExit(leases, { shutdown: () => stopRunResources() });
     process.env[LEASED_DEVICES_ENV] = leases.toEnv();
   }
 
-  // One Appium server is shared by every local project selected for this run.
-  let appiumProcess: ChildProcess | undefined;
-
   // Order matters: the leases go last, so no other run takes a device while it is shutting down.
   const teardown = async () => {
+    await stopRunResources();
+    leases?.release();
+    stopReleasingOnExit?.();
+  };
+
+  async function stopRunResources() {
     if (appiumProcess) {
       try {
         await stopAppiumServer(appiumProcess);
@@ -132,9 +167,7 @@ async function globalSetup(config: FullConfig<AppwrightConfig>) {
     } catch (error: any) {
       logger.error(`Failed to shut down emulators: ${error?.message ?? error}`);
     }
-    leases?.release();
-    stopReleasingOnExit?.();
-  };
+  }
 
   try {
     for (const project of selected) {

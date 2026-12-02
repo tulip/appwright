@@ -451,12 +451,10 @@ export type LeasedDevice = {
   avd?: string;
   name?: string;
   /**
-   * Host-wide port slot leased with the device. Per-session Appium ports are derived from it, so
-   * concurrent runs never collide.
+   * Port slot leased with the device. Per-session Appium ports are derived from it, so concurrent
+   * runs that share a lease directory never collide.
    */
   portSlot: number;
-  /** Whether the device was already running when it was leased. */
-  online?: boolean;
 };
 
 /**

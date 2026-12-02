@@ -141,6 +141,50 @@ describe('LeaseStore', () => {
     expect(fs.existsSync(mutex)).toBe(false);
   });
 
+  test('withMutex is re-entrant, so tryAcquire can run inside a larger selection', () => {
+    const started = Date.now();
+    const result = store.withMutex(() =>
+      store.withMutex(() => store.tryAcquire([deviceLeaseKey('x')], owner(process.pid))),
+    );
+    expect(result.ok).toBe(true);
+    // A non-re-entrant mutex would wait on itself until its 15 s timeout.
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(fs.existsSync(path.join(dir, '.mutex'))).toBe(false);
+    // And the mutex is really released afterwards.
+    expect(store.tryAcquire([deviceLeaseKey('y')], owner(process.pid)).ok).toBe(true);
+  });
+
+  test('breaking an abandoned mutex re-checks it under the breaker lock', async () => {
+    const mutex = path.join(dir, '.mutex');
+    const breakMutex = (target: string) =>
+      (store as unknown as { breakAbandonedMutex(m: string): void }).breakAbandonedMutex(target);
+
+    // Another waiter is breaking it right now: leave it to them.
+    fs.mkdirSync(mutex, { recursive: true });
+    fs.writeFileSync(path.join(mutex, 'owner'), String(await deadPid()));
+    fs.mkdirSync(`${mutex}.break`);
+    breakMutex(mutex);
+    expect(fs.existsSync(mutex)).toBe(true);
+    fs.rmSync(`${mutex}.break`, { recursive: true });
+
+    // The mutex was broken and re-taken by a live process since this waiter looked: keep it.
+    fs.writeFileSync(path.join(mutex, 'owner'), String(otherLivePid()));
+    breakMutex(mutex);
+    expect(fs.existsSync(mutex)).toBe(true);
+    expect(fs.existsSync(`${mutex}.break`)).toBe(false);
+  });
+
+  test('a breaker lock left by a dead process does not block the mutex for good', async () => {
+    const mutex = path.join(dir, '.mutex');
+    fs.mkdirSync(mutex, { recursive: true });
+    fs.writeFileSync(path.join(mutex, 'owner'), String(await deadPid()));
+    fs.mkdirSync(`${mutex}.break`);
+    const old = new Date(Date.now() - 60_000);
+    fs.utimesSync(`${mutex}.break`, old, old);
+    expect(store.tryAcquire([deviceLeaseKey('x')], owner(process.pid)).ok).toBe(true);
+    expect(fs.existsSync(`${mutex}.break`)).toBe(false);
+  });
+
   test('describeHolder names the run, project and pid', () => {
     const text = describeHolder({ key: 'device:x', ...owner(1234, 'nightly') });
     expect(text).toContain('run "nightly"');

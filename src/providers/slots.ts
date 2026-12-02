@@ -53,9 +53,9 @@ type SlotDeviceConfig = Pick<LocalDeviceConfig | EmulatorConfig, 'udid' | 'devic
  *   session as recommended by the XCUITest parallel-tests guide; keyed by port slot rather than
  *   device so a warm WDA build is reused by whichever device takes the slot next).
  *
- * Ports come from the host-wide port slot leased with the device, not from the worker slot or the
- * device's position in its pool, so two concurrent runs (or two projects of one platform) never
- * get the same ports. The bases are the driver defaults; slots whose ports another program already
+ * Ports come from the port slot leased with the device, not from the worker slot or the
+ * device's position in its pool, so two concurrent sessions (of two runs, or of two projects with
+ * different pools) never get the same ports. The bases are the driver defaults; slots whose ports another program already
  * listens on are skipped when the slot is leased.
  */
 export function getSlotCapabilities(

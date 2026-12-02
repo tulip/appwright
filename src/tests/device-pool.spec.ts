@@ -12,6 +12,7 @@ import {
   leaseRunDevices,
   matchPinnedDevice,
   PoolProject,
+  releaseOnExit,
 } from '../providers/device-pool';
 import { avdLeaseKey, deviceLeaseKey, LeaseStore, portSlotLeaseKey } from '../providers/leases';
 import { DeviceEntry } from '../types';
@@ -94,7 +95,7 @@ describe('leaseRunDevices without --device', () => {
       }),
     });
     expect(leases.byProject.android).toEqual([
-      { udid: 'emulator-5554', avd: 'Pixel_A', name: 'Pixel_A', portSlot: 0, online: false },
+      { udid: 'emulator-5554', avd: 'Pixel_A', name: 'Pixel_A', portSlot: 0 },
     ]);
     expect(leases.keys.sort()).toEqual(
       [deviceLeaseKey('emulator-5554'), avdLeaseKey('Pixel_A'), portSlotLeaseKey(0)].sort(),
@@ -257,12 +258,54 @@ describe('leaseRunDevices without --device', () => {
     expect(store.list()).toEqual([]);
   });
 
-  test('two projects of one run never share a device', async () => {
-    const pool = [{ udid: 'shared' }, { udid: 'second' }];
+  test("projects that share a pool share the run's devices and port slots, slot by slot", async () => {
+    // Playwright's worker slots span the run, so slot n of `one` and of `two` never run at once.
+    const pool = [{ udid: 'first' }, { udid: 'second' }];
+    let probes = 0;
     const leases = await leaseRunDevices(
       [
-        project({ name: 'one', kind: 'android-device', pool }),
-        project({ name: 'two', kind: 'android-device', pool }),
+        project({ name: 'one', kind: 'android-device', pool, count: 2 }),
+        // Same devices listed in another order still count as the same pool.
+        project({ name: 'two', kind: 'android-device', pool: [...pool].reverse(), count: 2 }),
+      ],
+      {
+        runName: 'a',
+        workers: 2,
+        store,
+        portInUse: noPortInUse,
+        probe: async (kind, entries) => {
+          probes++;
+          return probeFrom({ first: online(), second: online() })(kind, entries);
+        },
+      },
+    );
+    const expected = [
+      { udid: 'first', portSlot: 0 },
+      { udid: 'second', portSlot: 1 },
+    ];
+    expect(leases.byProject.one).toEqual(expected);
+    expect(leases.byProject.two).toEqual(expected);
+    expect(probes).toBe(1);
+    expect(leases.keys.sort()).toEqual(
+      [
+        deviceLeaseKey('first'),
+        deviceLeaseKey('second'),
+        portSlotLeaseKey(0),
+        portSlotLeaseKey(1),
+      ].sort(),
+    );
+    expect(store.read(deviceLeaseKey('first'))?.project).toBe('one, two');
+  });
+
+  test('projects with overlapping but different pools never share a device', async () => {
+    const leases = await leaseRunDevices(
+      [
+        project({ name: 'one', kind: 'android-device', pool: [{ udid: 'shared' }] }),
+        project({
+          name: 'two',
+          kind: 'android-device',
+          pool: [{ udid: 'shared' }, { udid: 'second' }],
+        }),
       ],
       {
         runName: 'a',
@@ -275,6 +318,35 @@ describe('leaseRunDevices without --device', () => {
     expect(leases.byProject.one![0]!.udid).toBe('shared');
     expect(leases.byProject.two![0]!.udid).toBe('second');
     expect(leases.byProject.one![0]!.portSlot).not.toBe(leases.byProject.two![0]!.portSlot);
+  });
+
+  test('a device only this run holds is not worth waiting for', async () => {
+    const error = await leaseRunDevices(
+      [
+        project({ name: 'one', kind: 'android-device', pool: [{ udid: 'shared' }] }),
+        project({
+          name: 'two',
+          kind: 'android-device',
+          pool: [{ udid: 'shared' }, { udid: 'gone' }],
+        }),
+      ],
+      {
+        runName: 'a',
+        workers: 1,
+        waitSeconds: 60,
+        store,
+        portInUse: noPortInUse,
+        probe: probeFrom({ shared: online(), gone: unavailable('not connected') }),
+        sleep: async () => {
+          throw new Error('should not wait');
+        },
+      },
+    ).catch((e) => e);
+    expect(error).toBeInstanceOf(DeviceSelectionError);
+    expect(error.retriable).toBe(false);
+    expect(error.message).toContain('in use by project "one" of this run');
+    expect(error.message).not.toContain('--wait-for-device');
+    expect(store.list()).toEqual([]);
   });
 
   test('skips port slots whose ports another program already listens on', async () => {
@@ -411,17 +483,20 @@ describe('leaseRunDevices with --device', () => {
         portInUse: noPortInUse,
         probe: probeNever,
       }),
-    ).rejects.toThrow(/Pass --workers 1/);
+    ).rejects.toThrow(/pass --workers 1/);
     await expect(
-      leaseRunDevices([project({ pool }), project({ name: 'ios', pool })], {
-        runName: 'a',
-        workers: 1,
-        pinned: 'emulator-5554',
-        store,
-        portInUse: noPortInUse,
-        probe: probeNever,
-      }),
-    ).rejects.toThrow(/2 local projects are selected/);
+      leaseRunDevices(
+        [project({ pool }), project({ name: 'ios', kind: 'ios-simulator', pool: [{ udid: 'S' }] })],
+        {
+          runName: 'a',
+          workers: 1,
+          pinned: 'emulator-5554',
+          store,
+          portInUse: noPortInUse,
+          probe: probeNever,
+        },
+      ),
+    ).rejects.toThrow(/use 2 different device pools \(android; ios\)/);
     await expect(
       leaseRunDevices([project({ pool: [] })], {
         runName: 'a',
@@ -432,6 +507,83 @@ describe('leaseRunDevices with --device', () => {
         probe: probeNever,
       }),
     ).rejects.toThrow(/needs a device pool/);
+  });
+
+  test('projects that share one pool can be pinned together and drive the same device', async () => {
+    const leases = await leaseRunDevices(
+      [project({ pool }), project({ name: 'android-webview', pool })],
+      {
+        runName: 'a',
+        workers: 1,
+        pinned: 'big phone',
+        store,
+        portInUse: noPortInUse,
+        probe,
+      },
+    );
+    expect(leases.byProject.android).toEqual(leases.byProject['android-webview']);
+    expect(leases.byProject.android!.map((device) => device.udid)).toEqual(['emulator-5556']);
+  });
+});
+
+describe('releaseOnExit', () => {
+  // The handler only acts when it is the signal's sole listener (Playwright owns SIGINT).
+  const sighupFree = process.listenerCount('SIGHUP') === 0;
+
+  async function leased() {
+    return leaseRunDevices([project({ kind: 'android-device', pool: [{ udid: 'd' }] })], {
+      runName: 'a',
+      workers: 1,
+      store,
+      portInUse: noPortInUse,
+      probe: probeFrom({ d: online() }),
+    });
+  }
+
+  test.runIf(sighupFree)('on a signal, shuts down first, then releases, then exits', async () => {
+    const leases = await leased();
+    const events: string[] = [];
+    let exited!: () => void;
+    const done = new Promise<void>((resolve) => (exited = resolve));
+    const uninstall = releaseOnExit(leases, {
+      shutdown: async () => {
+        events.push(`shutdown, lease held: ${!!store.read(deviceLeaseKey('d'))}`);
+      },
+      exit: (code) => {
+        events.push(`exit ${code}, lease held: ${!!store.read(deviceLeaseKey('d'))}`);
+        exited();
+      },
+    });
+    try {
+      process.emit('SIGHUP');
+      await done;
+    } finally {
+      uninstall();
+    }
+    expect(events).toEqual(['shutdown, lease held: true', 'exit 129, lease held: false']);
+  });
+
+  test.runIf(sighupFree)('a shutdown that hangs is cut off and the run still exits', async () => {
+    const leases = await leased();
+    let exitCode: number | undefined;
+    let exited!: () => void;
+    const done = new Promise<void>((resolve) => (exited = resolve));
+    const uninstall = releaseOnExit(leases, {
+      shutdown: () => new Promise(() => {}),
+      shutdownTimeoutMs: 20,
+      exit: (code) => {
+        exitCode = code;
+        exited();
+      },
+    });
+    try {
+      process.emit('SIGHUP');
+      await done;
+    } finally {
+      uninstall();
+    }
+    expect(exitCode).toBe(129);
+    expect(store.read(deviceLeaseKey('d'))).toBeUndefined();
   });
 });
 

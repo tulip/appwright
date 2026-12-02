@@ -130,8 +130,8 @@ export function parseXctraceDevices(stdout: string): PhysicalIOSDevice[] {
       section = line.includes('Devices Offline')
         ? 'offline'
         : line.includes('== Devices ==')
-        ? 'online'
-        : undefined;
+          ? 'online'
+          : undefined;
       continue;
     }
     if (!section) {

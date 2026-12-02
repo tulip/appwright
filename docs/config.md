@@ -254,9 +254,20 @@ Rules to keep in mind:
 - `workers` must not exceed the number of entries in `devices`. When `devices` is listed,
   Appwright checks this in global setup and fails fast with a message telling you to add devices
   or lower `workers`, before any session is opened. A pool may be larger than `workers`: the run
-  leases the first free devices in pool order and leaves the rest for other runs. Configs that use the single-`udid` shorthand
-  (or neither) are left to the old behaviour: they keep running as long as Playwright spawns one
-  worker, and the second worker fails when it asks for a device it has not been given.
+  leases the first free devices in pool order and leaves the rest for other runs. Configs that use
+  the single-`udid` shorthand (or neither) are left to the old behaviour: they keep running as long
+  as Playwright spawns one worker, and the second worker fails when it asks for a device it has
+  not been given.
+- A run leases `workers` devices (or the whole pool, if it is smaller) for its whole duration,
+  even if Playwright ends up starting fewer workers, for example one spec file with
+  `fullyParallel: false`. So with the default `workers: 2` and a pool of two, one run holds both
+  devices and a second run started alongside it fails (or waits). To run side by side, list more
+  devices than `workers`, or pass a lower `--workers` to each run.
+- Projects selected in one run whose `devices` list the same devices (in any order) share the
+  devices the run leased: Playwright's worker slots span the whole run, so slot `n` is never busy
+  in two projects at once. Projects whose pools only overlap lease separately and never get the
+  same device. Projects that run because a selected project depends on them (`dependencies`,
+  `teardown`) get devices too.
 - The worker slot is Playwright's `parallelIndex`, not `workerIndex`. When Playwright restarts a
   worker after a failure the new worker reuses the same `parallelIndex`, so a retried test runs on
   the same device as the original attempt. Leases belong to the run, not the worker, so the
@@ -268,8 +279,8 @@ Rules to keep in mind:
   already installed.
 - Ports that must be unique per concurrent session on one host (`systemPort` on Android;
   `wdaLocalPort` and `mjpegServerPort` on iOS) come from a port slot that is leased together with
-  the device, so they never collide across workers, projects or concurrent runs, and you do not
-  need to set them. Slot `n` uses `8200 + n`, `8100 + n` and `9100 + n`; there are 100 slots,
+  the device, so they never collide across workers, projects or concurrent runs that share a
+  lease directory (see below), and you do not need to set them. Slot `n` uses `8200 + n`, `8100 + n` and `9100 + n`; there are 100 slots,
   and a slot with a port that another program already listens on is skipped.
   `derivedDataPath` (WebDriverAgent build output) is `$TMPDIR/appwright-wda/slot-<n>`, so a WDA
   build is reused by whichever device takes the slot next.
@@ -351,14 +362,15 @@ project, or an iOS and an Android run side by side. Before anything boots or App
 setup leases the devices the run will use from each selected project's pool:
 
 1. It checks which pool entries are usable right now (see the table below).
-2. Under a host-wide lock it skips entries another run has leased, takes the first free usable
+2. Under a lock in the lease directory it skips entries another run has leased, takes the first free usable
    entries (one per worker), and records a lease for each: the udid, the AVD for Android
    emulators, and a port slot. A lease records the run name, project, pid, start time and working
    directory.
 3. Workers get the leased devices from global setup; worker slot `n` drives the `n`-th one.
 4. At the end of the run, after Appium has stopped and the emulators/simulators this run booted
    have shut down, the leases are released. They are also released when global setup fails, on
-   SIGTERM/SIGHUP, and when the process exits. A lease whose process is no longer alive (for
+   SIGTERM/SIGHUP (after stopping Appium and those emulators/simulators, for at most 30 s), and
+   when the process exits. A lease whose process is no longer alive (for
    example after `kill -9`) is stale, and the next run reclaims it.
 
 If the pool has too few free devices, the run fails at once with a list of every pool entry and why
@@ -370,10 +382,16 @@ busy device to be released instead.
 | Android emulator          | `adb devices` lists it as `device`, or it is not running and its `avd` (or the first installed AVD) exists |
 | Android physical device   | `adb devices` lists it as `device`; `unauthorized` and `offline` are reported as such |
 | iOS simulator             | `xcrun simctl list devices` has it, available, `Booted` or `Shutdown`           |
-| iOS physical device       | `xcrun devicectl list devices` shows it paired and reachable (falls back to `xcrun xctrace list devices`) |
+| iOS physical device       | `xcrun devicectl list devices` shows it paired and reachable (falls back to `xcrun xctrace list devices` only when `devicectl` itself fails). Requires iOS 17 or later: `devicectl` does not list older devices, so they are reported as not connected |
 
 Leases are files under `$TMPDIR/appwright-leases` (set `APPWRIGHT_LEASE_DIR` to use another
 directory). Deleting a lease file by hand releases that device.
+
+Only runs that use the same lease directory see each other's leases. On macOS `$TMPDIR` is
+different for every user account, so by default runs of one user coordinate with each other, but
+not with runs of another account on the same Mac (say a CI agent and a developer). To share
+devices across accounts, point `APPWRIGHT_LEASE_DIR` at one directory that every account can
+write to.
 
 ### Choosing a device: `--device`
 
@@ -394,7 +412,11 @@ boots, with a non-zero exit code, when:
 - it is not usable (not connected, unauthorized, missing runtime or AVD, ...),
 - another run holds it (the error names the run; add `--wait-for-device <seconds>` to wait),
 - the name matches more than one entry (pass the udid instead),
-- more than one local project is selected, or `workers` is above 1 (pass `--workers 1`).
+- the selected local projects use different device pools,
+- `--workers` above 1 is passed explicitly.
+
+A pinned device drives one worker: when you pass `--device` (or set `APPWRIGHT_DEVICE`) without
+`--workers`, the appwright CLI adds `--workers 1` for you.
 
 `--wait-for-device <seconds>` (or `APPWRIGHT_WAIT_FOR_DEVICE`) also works without `--device`: the
 run waits for enough pool devices to become free.
