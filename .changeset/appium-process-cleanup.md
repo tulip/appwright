@@ -2,7 +2,7 @@
 '@tulip/appwright': patch
 ---
 
-Appium is found on disk: the project's own `node_modules/appium` at or above the working directory, else appwright's. Node's global folders (`NODE_PATH`, `~/.node_modules`) are not searched, and a package `exports` map does not get in the way. The server and the driver commands run Appium's `bin.appium` with the current Node rather than through `npx`, so the startup-timeout, port-clash and exit-guard kills reach Appium itself and free its port. If no Appium is found, the error says where it looked.
+Appium is found by looking for `node_modules/appium` on disk, at or above the working directory and then in appwright's own install, and runs from its `bin.appium` entry. Node's global folders (`NODE_PATH`, `~/.node_modules`) can no longer supply it, and a package `exports` map does not get in the way. A copy whose entry file is missing, for example after an interrupted install, is skipped with a warning. Installs without `node_modules` folders (Yarn PnP) fall back to Node's resolver for appwright's own Appium. When none is found, the error says where it looked.
 
 Once the server is up, its output is only logged. Before, a later `EADDRINUSE` line, for example from a session's chromedriver, killed the running shared server. Startup output is now matched line by line, so a ready line split across two output chunks no longer leads to a 60 s timeout and a killed server.
 

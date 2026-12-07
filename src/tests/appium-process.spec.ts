@@ -67,8 +67,11 @@ function tempDir(prefix: string): string {
   return dir;
 }
 
-/** A project dir whose node_modules/appium has this package.json, as an installed Appium would. */
-function fakeProject(packageJson: Record<string, unknown>): string {
+/**
+ * A project dir whose node_modules/appium has this package.json and, unless `writeEntry` is
+ * false, the file its `bin` names, as an installed Appium would.
+ */
+function fakeProject(packageJson: Record<string, unknown>, writeEntry = true): string {
   const root = tempDir('appwright-appium-');
   const pkgDir = path.join(root, 'node_modules', 'appium');
   fs.mkdirSync(pkgDir, { recursive: true });
@@ -76,6 +79,12 @@ function fakeProject(packageJson: Record<string, unknown>): string {
     path.join(pkgDir, 'package.json'),
     JSON.stringify({ name: 'appium', ...packageJson }),
   );
+  const bin = packageJson.bin as string | Record<string, string> | undefined;
+  const entry = typeof bin === 'string' ? bin : (bin?.appium ?? 'index.js');
+  if (writeEntry) {
+    fs.mkdirSync(path.dirname(path.join(pkgDir, entry)), { recursive: true });
+    fs.writeFileSync(path.join(pkgDir, entry), '');
+  }
   return root;
 }
 
@@ -113,14 +122,40 @@ test('resolveAppiumEntry accepts a string bin and ignores an exports map', () =>
   );
 });
 
-test("resolveAppiumEntry falls back to appwright's own Appium, then says what is missing", () => {
+test("resolveAppiumEntry falls back to appwright's own Appium", () => {
   const empty = tempDir('appwright-empty-');
   const own = resolveAppiumEntry(empty, __dirname);
   expect(path.basename(own)).toBe('index.js');
   expect(fs.existsSync(own)).toBe(true);
-  expect(() => resolveAppiumEntry(empty, tempDir('appwright-own-'))).toThrow(
-    /could not find node_modules\/appium/,
-  );
+});
+
+test('resolveAppiumEntry skips a project copy whose entry file is missing', () => {
+  const project = fakeProject({ bin: { appium: 'index.js' } }, false);
+  const own = resolveAppiumEntry(project, __dirname);
+  expect(own.startsWith(project)).toBe(false);
+  expect(fs.existsSync(own)).toBe(true);
+});
+
+test("resolveAppiumEntry tries Node's resolver last, for installs without node_modules", () => {
+  const unplugged = fakeProject({ bin: { appium: 'index.js' } });
+  const pkgDir = path.join(unplugged, 'node_modules', 'appium');
+  // Neither walk sees a node_modules/appium (as under Yarn PnP); only this file exists.
+  const exists = (file: string) => file === path.join(pkgDir, 'index.js');
+  expect(
+    resolveAppiumEntry('/project', '/appwright/dist/providers', {
+      exists,
+      resolvePackage: () => pkgDir,
+    }),
+  ).toBe(path.join(pkgDir, 'index.js'));
+});
+
+test('resolveAppiumEntry says what is missing when nothing is found', () => {
+  expect(() =>
+    resolveAppiumEntry('/project', '/appwright/dist/providers', {
+      exists: () => false,
+      resolvePackage: () => undefined,
+    }),
+  ).toThrow(/could not find a usable appium package above \/project/);
 });
 
 test('spawns Appium with this Node binary, not through npx, so signals reach it', async () => {

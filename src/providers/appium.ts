@@ -35,11 +35,14 @@ export class AppiumPortInUseError extends Error {
  * (`NODE_PATH`, `~/.node_modules`, …) before the next path, and it throws instead of moving on
  * when a package's `exports` map hides `package.json`.
  */
-export function findAppiumPackage(from: string): string | undefined {
+export function findAppiumPackage(
+  from: string,
+  exists: (file: string) => boolean = existsSync,
+): string | undefined {
   let dir = path.resolve(from);
   for (;;) {
     const candidate = path.join(dir, 'node_modules', 'appium');
-    if (existsSync(path.join(candidate, 'package.json'))) {
+    if (exists(path.join(candidate, 'package.json'))) {
       return candidate;
     }
     const parent = path.dirname(dir);
@@ -50,24 +53,8 @@ export function findAppiumPackage(from: string): string | undefined {
   }
 }
 
-/**
- * Appium's CLI entry point (`bin.appium` in its package.json): the project's own `appium` when
- * one is installed at or above `cwd`, so a pinned version and the drivers installed for it keep
- * working, else appwright's. Found on disk rather than with `npx appium`, which finds it only when
- * the install hoists Appium's bin into the project's node_modules/.bin, and whose `npm exec`
- * wrapper does not pass SIGKILL on to Appium.
- */
-export function resolveAppiumEntry(
-  cwd: string = process.cwd(),
-  ownDir: string = __dirname,
-): string {
-  const packageDir = findAppiumPackage(cwd) ?? findAppiumPackage(ownDir);
-  if (!packageDir) {
-    throw new Error(
-      `Appium: could not find node_modules/appium above ${cwd} or appwright's install (${ownDir}). ` +
-        'Reinstall dependencies so the appium package is present.',
-    );
-  }
+/** The CLI entry (`bin.appium`, else `index.js`) of the Appium package in `packageDir`. */
+function appiumBinOf(packageDir: string): string {
   const { bin } = JSON.parse(readFileSync(path.join(packageDir, 'package.json'), 'utf8')) as {
     bin?: string | Record<string, string>;
   };
@@ -75,16 +62,73 @@ export function resolveAppiumEntry(
   return path.resolve(packageDir, entry);
 }
 
+/**
+ * appwright's own Appium through Node's resolver: the last resort, for installs without
+ * `node_modules` folders (Yarn PnP, where Appium's postinstall gets it unplugged into
+ * `.yarn/unplugged/`). Not tried first because of the global-folder and `exports` issues above.
+ */
+function resolveOwnAppiumPackage(): string | undefined {
+  try {
+    return path.dirname(require.resolve('appium/package.json', { paths: [__dirname] }));
+  } catch {
+    return undefined;
+  }
+}
+
+export type ResolveAppiumOptions = {
+  /** File-exists check; injectable for tests. */
+  exists?: (file: string) => boolean;
+  /** Last-resort lookup when neither walk finds a usable Appium. */
+  resolvePackage?: () => string | undefined;
+};
+
+/**
+ * Appium's CLI entry point (`bin.appium` in its package.json), first found of:
+ * 1. the project's own `appium` at or above `cwd`, so a pinned version and the drivers installed
+ *    for it keep working;
+ * 2. appwright's, walking up from `ownDir`;
+ * 3. appwright's through Node's resolver (Yarn PnP).
+ * A copy whose entry file is missing (for example after an interrupted install) is skipped with a
+ * warning. Found on disk rather than with `npx appium`, which finds it only when the install
+ * hoists Appium's bin into node_modules/.bin, and whose `npm exec` wrapper does not pass SIGKILL
+ * on to Appium.
+ */
+export function resolveAppiumEntry(
+  cwd: string = process.cwd(),
+  ownDir: string = __dirname,
+  { exists = existsSync, resolvePackage = resolveOwnAppiumPackage }: ResolveAppiumOptions = {},
+): string {
+  const tried = new Set<string>();
+  const candidates = [
+    () => findAppiumPackage(cwd, exists),
+    () => findAppiumPackage(ownDir, exists),
+    resolvePackage,
+  ];
+  for (const find of candidates) {
+    const packageDir = find();
+    if (!packageDir || tried.has(packageDir)) {
+      continue;
+    }
+    tried.add(packageDir);
+    const entry = appiumBinOf(packageDir);
+    if (exists(entry)) {
+      return entry;
+    }
+    logger.warn(`Skipping Appium in ${packageDir}: its entry ${entry} is missing.`);
+  }
+  throw new Error(
+    `Appium: could not find a usable appium package above ${cwd} or in appwright's install ` +
+      `(${ownDir}). Reinstall dependencies so the appium package is present.`,
+  );
+}
+
 let appiumEntry: string | undefined;
 
 function resolveAppium(): string {
   if (appiumEntry === undefined) {
-    try {
-      appiumEntry = resolveAppiumEntry();
-    } catch (error) {
-      logger.error(errorMessage(error));
-      throw error;
-    }
+    // A failure is not logged here: the error says what is missing and reaches the user once,
+    // through global setup.
+    appiumEntry = resolveAppiumEntry();
     logger.log(`Using Appium from ${appiumEntry}`);
   }
   return appiumEntry;
