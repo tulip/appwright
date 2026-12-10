@@ -1,10 +1,10 @@
 import type { Reporter, TestCase, TestResult } from '@playwright/test/reporter';
-import { getProviderClass } from './providers';
+import { getProviderClass, providerRecordsVideo } from './providers';
 import fs from 'fs';
 import path from 'path';
 import ffmpeg from 'fluent-ffmpeg';
-import ffmpegInstaller from '@ffmpeg-installer/ffmpeg';
 import { logger } from './logger';
+import { bundledFfmpegPath } from './providers/appium';
 import { basePath } from './utils';
 import { WorkerInfo, WorkerInfoStore } from './fixture/workerInfo';
 
@@ -35,8 +35,14 @@ class VideoDownloader implements Reporter {
       // This is a test that ran with the `device` fixture
       const sessionId = sessionIdAnnotation.description;
       const providerName = providerNameAnnotation.description;
-      const provider = getProviderClass(providerName!);
-      this.downloadAndAttachDeviceVideo(test, result, provider, sessionId!);
+      if (providerRecordsVideo(providerName!)) {
+        this.downloadAndAttachDeviceVideo(
+          test,
+          result,
+          getProviderClass(providerName!),
+          sessionId!,
+        );
+      }
       const otherAnnotations = test.annotations.filter(
         ({ type }) => type !== 'sessionId' && type !== 'providerName',
       );
@@ -66,7 +72,7 @@ class VideoDownloader implements Reporter {
           if (!providerName || !sessionId) {
             throw new Error(`Provider name or session id not found for worker: ${workerIndex}`);
           }
-          if (!this.providerSupportsVideo(providerName)) {
+          if (!providerRecordsVideo(providerName)) {
             return; // Nothing to do here
           }
           if (endTime) {
@@ -153,9 +159,6 @@ class VideoDownloader implements Reporter {
     sessionId: string,
   ) {
     const videoFileName = `${test.id}`;
-    if (!providerClass.downloadVideo) {
-      return;
-    }
     const downloadPromise = providerClass
       .downloadVideo(sessionId, basePath(), videoFileName)
       .then((downloadedVideo: { path: string; contentType: string } | null) => {
@@ -169,11 +172,6 @@ class VideoDownloader implements Reporter {
         return downloadedVideo;
       });
     this.downloadPromises.push(downloadPromise);
-  }
-
-  private providerSupportsVideo(providerName: string) {
-    const provider = getProviderClass(providerName);
-    return !!provider.downloadVideo;
   }
 }
 
@@ -218,8 +216,13 @@ function trimVideo({
   fs.copyFileSync(originalVideoPath, copyFullPath);
   return new Promise((resolve, reject) => {
     let stdErrs = '';
-    ffmpeg(copyFullPath)
-      .setFfmpegPath(ffmpegInstaller.path)
+    const command = ffmpeg(copyFullPath);
+    // Without the bundled binary, fluent-ffmpeg falls back to FFMPEG_PATH or the ffmpeg on PATH.
+    const ffmpegPath = bundledFfmpegPath();
+    if (ffmpegPath) {
+      command.setFfmpegPath(ffmpegPath);
+    }
+    command
       .setStartTime(startSecs)
       .setDuration(durationSecs)
       .output(fullOutputPath)

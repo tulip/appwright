@@ -17,22 +17,16 @@ import {
 } from './run-name';
 import { AppwrightConfig } from './types';
 
-const resolveGlobalSetup = () => {
-  const pathToInstalledAppwright = require.resolve('.');
-  const directory = path.dirname(pathToInstalledAppwright);
-  return path.join(directory, 'global-setup.js');
-};
+// The built `config.js` sits next to `global-setup.js` and `reporter.js` in `dist`, so this
+// module's own folder is used rather than `require.resolve('.')`, which needs the installed package
+// and fails when the source is loaded directly (unit tests).
+const resolveGlobalSetup = () => path.join(__dirname, 'global-setup.js');
 
-const resolveVideoReporter = () => {
-  const pathToInstalledAppwright = require.resolve('.');
-  const directory = path.dirname(pathToInstalledAppwright);
-  return path.join(directory, 'reporter.js');
-};
+const resolveVideoReporter = () => path.join(__dirname, 'reporter.js');
 
 const defaultReporters: ReporterDescription[] = [['list'], ['html', { open: 'always' }]];
 
 const defaultConfig: PlaywrightTestConfig<AppwrightConfig> = {
-  globalSetup: resolveGlobalSetup(),
   testDir: './tests',
   // This is turned off so that a persistent device fixture can be
   // used across tests in a file where they run sequentially
@@ -72,14 +66,24 @@ export function defineConfig(config: PlaywrightTestConfig<AppwrightConfig>) {
   const outputDir = publishOutputDir(runOutputDir(runName, config.outputDir ?? DEFAULT_OUTPUT_DIR));
   return defineConfigPlaywright<AppwrightConfig>({
     ...defaultConfig,
+    globalSetup: resolveGlobalSetup(),
     ...config,
     outputDir,
     reporter: [[resolveVideoReporter()], ...applyRunNameToReporters(reporterConfig, runName)],
-    use: {
-      ...defaultConfig.use,
-      expectTimeout: config.use?.expectTimeout
-        ? config.use!.expectTimeout
-        : defaultConfig.use?.expectTimeout,
-    },
+    use: mergeUseOptions(config.use),
   });
+}
+
+/**
+ * The top-level `use` of a config: appwright's defaults overlaid with the consumer's, so options
+ * such as `video` apply to every project as they do in Playwright.
+ */
+export function mergeUseOptions(
+  use: PlaywrightTestConfig<AppwrightConfig>['use'],
+): PlaywrightTestConfig<AppwrightConfig>['use'] {
+  return {
+    ...defaultConfig.use,
+    ...use,
+    expectTimeout: use?.expectTimeout ? use.expectTimeout : defaultConfig.use?.expectTimeout,
+  };
 }
