@@ -17,17 +17,12 @@ import {
 } from './run-name';
 import { AppwrightConfig } from './types';
 
-const resolveGlobalSetup = () => {
-  const pathToInstalledAppwright = require.resolve('.');
-  const directory = path.dirname(pathToInstalledAppwright);
-  return path.join(directory, 'global-setup.js');
-};
+// The built `config.js` sits next to `global-setup.js` and `reporter.js` in `dist`, so this
+// module's own folder is used rather than `require.resolve('.')`, which needs the installed package
+// and fails when the source is loaded directly (unit tests).
+const resolveGlobalSetup = () => path.join(__dirname, 'global-setup.js');
 
-const resolveVideoReporter = () => {
-  const pathToInstalledAppwright = require.resolve('.');
-  const directory = path.dirname(pathToInstalledAppwright);
-  return path.join(directory, 'reporter.js');
-};
+const resolveVideoReporter = () => path.join(__dirname, 'reporter.js');
 
 const defaultReporters: ReporterDescription[] = [['list'], ['html', { open: 'always' }]];
 
@@ -71,8 +66,6 @@ export function defineConfig(config: PlaywrightTestConfig<AppwrightConfig>) {
   const outputDir = publishOutputDir(runOutputDir(runName, config.outputDir ?? DEFAULT_OUTPUT_DIR));
   return defineConfigPlaywright<AppwrightConfig>({
     ...defaultConfig,
-    // Resolved here rather than in `defaultConfig` so importing this module does not need the
-    // built package next to it.
     globalSetup: resolveGlobalSetup(),
     ...config,
     outputDir,

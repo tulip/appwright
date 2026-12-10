@@ -95,8 +95,10 @@ export function recordingOptions(platform: Platform): Record<string, unknown> {
  *
  * Playwright has no public API for this; `_currentHookType()` is internal (present in 1.58). If a
  * later version drops it, hooks are recorded again rather than tests going unrecorded. A hook's
- * fixture borrows a neighbouring test's `testInfo` (the last test's, for `afterAll`), so its video
- * would then sit next to that test's as `video-1.mp4` rather than replace it.
+ * fixture borrows a test's `testInfo`, so its video would land in that test's folder without
+ * replacing the test's own. For `beforeAll` (first test) the hook is torn down before the test
+ * runs, so the hook's video takes `video.mp4` and the test's becomes `video-1.mp4`; for `afterAll`
+ * (last test) the test's video is already `video.mp4` and the hook's becomes `video-1.mp4`.
  */
 export function isInsideAllHook(testInfo: TestInfo): boolean {
   const currentHookType = (testInfo as unknown as { _currentHookType?: () => string | undefined })

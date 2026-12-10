@@ -239,20 +239,26 @@ function forwardLines(prefix: string, data: Buffer, log: (...args: any[]) => voi
   }
 }
 
+let warnedNoBundledFfmpeg = false;
+
 /**
  * Where `@ffmpeg-installer/ffmpeg` put its binary, or `undefined` when it cannot say. The package
  * throws (a string) when it is loaded on a platform it has no binary for, or when its per-platform
- * optional package was not installed (`--omit=optional`), so it is loaded here, when an Appium
- * server starts, rather than whenever `@tulip/appwright` is imported.
+ * optional package was not installed (`--omit=optional`), so it is loaded only when ffmpeg is
+ * needed (an Appium server starting, the reporter trimming a video) rather than whenever
+ * `@tulip/appwright` or its reporter is imported. Warns once per process when it is missing.
  */
 export function bundledFfmpegPath(): string | undefined {
   try {
     return (require('@ffmpeg-installer/ffmpeg') as { path: string }).path;
   } catch (error) {
-    logger.warn(
-      `The bundled ffmpeg is not available (${errorMessage(error)}); screen recording needs ` +
-        'ffmpeg on PATH.',
-    );
+    if (!warnedNoBundledFfmpeg) {
+      warnedNoBundledFfmpeg = true;
+      logger.warn(
+        `The bundled ffmpeg is not available (${errorMessage(error)}); screen recording and ` +
+          'video trimming use the ffmpeg on PATH.',
+      );
+    }
     return undefined;
   }
 }
