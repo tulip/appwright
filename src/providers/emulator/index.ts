@@ -19,6 +19,7 @@ import {
   resolveDeviceEntries,
 } from '../slots';
 import { ensureEmulatorsBooted, listAvds } from './boot';
+import { ensureAndroidDeviceResponsive, findOnlyAndroidSerial } from './health';
 
 export class EmulatorProvider implements DeviceProvider {
   sessionId?: string;
@@ -107,6 +108,9 @@ Follow the steps mentioned in ${androidSimulatorConfigDocLink} to run test on An
           'globalSetup may have crashed; check the Appium logs above.',
       );
     }
+    if (this.project.use.platform == Platform.ANDROID) {
+      await this.ensureDeviceResponsive();
+    }
     const WebDriver = (await import('webdriver')).default;
     const webDriverClient = await WebDriver.newSession(config);
     this.sessionId = webDriverClient.sessionId;
@@ -129,6 +133,23 @@ Follow the steps mentioned in ${androidSimulatorConfigDocLink} to run test on An
       this.project.use.device?.provider!,
       this.project.use.buildPath,
     );
+  }
+
+  private async ensureDeviceResponsive() {
+    const deviceConfig = this.project.use.device as EmulatorConfig;
+    const entry = getDeviceEntryForSlot(deviceConfig, this.slot);
+    const udid = entry?.udid ?? (await findOnlyAndroidSerial());
+    if (!udid) {
+      return;
+    }
+    const sharedAvd =
+      !!entry?.avd &&
+      resolveDeviceEntries(deviceConfig).filter((other) => other.avd === entry.avd).length > 1;
+    await ensureAndroidDeviceResponsive(udid, {
+      avd: entry?.avd,
+      emulatorArgs: entry?.emulatorArgs,
+      readOnly: sharedAvd,
+    });
   }
 
   private async createConfig() {

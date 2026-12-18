@@ -135,9 +135,16 @@ function resolveAppium(): string {
 }
 
 /** Appium's CLI, run with this Node. */
-function appiumCommand(args: string[]): { command: string; args: string[] } {
-  return { command: process.execPath, args: [resolveAppium(), ...args] };
+function appiumCommand(
+  args: string[],
+  nodeArgs: string[] = [],
+): { command: string; args: string[] } {
+  return { command: process.execPath, args: [...nodeArgs, resolveAppium(), ...args] };
 }
+
+// Appium 3 leaves a session-cleanup rejection unhandled when adb times out, and Node's default
+// exits on it, killing the shared server. Fixed in @appium/base-driver 11 (Appium 4).
+export const APPIUM_NODE_ARGS = ['--unhandled-rejections=warn'];
 
 /** The Appium server spawned by this process, killed by the single `process.on('exit')` guard. */
 let trackedAppiumProcess: ChildProcess | undefined;
@@ -322,11 +329,10 @@ export function lineInspector(inspect: (text: string) => void): (chunk: string) 
 export async function startAppiumServer(port: number): Promise<ChildProcess> {
   // https://github.com/appium/appium-uiautomator2-driver?tab=readme-ov-file#automatic-discovery-of-compatible-chromedriver
   // Resolved before spawning so that a missing Appium rejects with a logged, readable error.
-  const { command, args } = appiumCommand([
-    '--port',
-    String(port),
-    '--allow-insecure=uiautomator2:chromedriver_autodownload',
-  ]);
+  const { command, args } = appiumCommand(
+    ['--port', String(port), '--allow-insecure=uiautomator2:chromedriver_autodownload'],
+    APPIUM_NODE_ARGS,
+  );
   return new Promise<ChildProcess>((resolve, reject) => {
     let settled = false;
     const appiumProcess = spawn(command, args, {

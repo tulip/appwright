@@ -101,6 +101,11 @@ export async function isDeviceOnline(platform: Platform, udid: string): Promise<
   );
 }
 
+export async function isDeviceListed(udid: string): Promise<boolean> {
+  const { stdout } = await execFileAsync('adb', ['devices'], { timeout: QUERY_TIMEOUT_MS });
+  return stdout.split('\n').some((line) => line.trim().split(/\s+/)[0] === udid);
+}
+
 /**
  * Boots every entry that is not online yet and waits for it to finish booting.
  * Android boots `emulator -avd <avd> -port <port from udid>`; iOS runs
@@ -210,7 +215,7 @@ export async function shutdownBootedEmulators(): Promise<void> {
 // Android
 // ---------------------------------------------------------------------------
 
-function getEmulatorPath(): string {
+export function getEmulatorPath(): string {
   const androidHome = process.env.ANDROID_HOME;
   if (!androidHome) {
     throw new Error(
@@ -218,6 +223,19 @@ function getEmulatorPath(): string {
     );
   }
   return path.join(androidHome, 'emulator', 'emulator');
+}
+
+export function emulatorLaunchArgs(
+  avd: string,
+  port: number,
+  readOnly: boolean,
+  extra: string[] = [],
+): string[] {
+  const args = ['-avd', avd, '-port', String(port), ...extra];
+  if (readOnly && !extra.includes('-read-only')) {
+    args.push('-read-only');
+  }
+  return args;
 }
 
 function launchAndroidEmulator(
@@ -232,10 +250,7 @@ function launchAndroidEmulator(
       `${readOnly ? ' (read-only: this AVD is shared by several entries)' : ''}...`,
   );
 
-  const args = ['-avd', entry.avd!, '-port', String(port)];
-  if (readOnly) {
-    args.push('-read-only');
-  }
+  const args = emulatorLaunchArgs(entry.avd!, port, readOnly, entry.emulatorArgs);
   const child = spawn(emulatorPath, args, {
     stdio: 'pipe',
     detached: false,
@@ -289,7 +304,7 @@ async function waitForAndroidBoot(tracked: TrackedEmulator): Promise<void> {
   }
 }
 
-async function waitForBootCompleted(udid: string): Promise<void> {
+export async function waitForBootCompleted(udid: string): Promise<void> {
   const deadline = Date.now() + BOOT_TIMEOUT_MS;
   const timeoutMessage = `Timed out after ${
     BOOT_TIMEOUT_MS / 60000
@@ -332,8 +347,11 @@ async function waitForBootCompleted(udid: string): Promise<void> {
 async function shutdownAndroidEmulator(udid: string): Promise<void> {
   const tracked = emulatorProcesses.get(udid);
   if (tracked && !isAlive(tracked.child)) {
-    // Already gone (e.g. it failed to boot); nothing to kill.
     emulatorProcesses.delete(udid);
+    // A worker may have restarted it (health.ts) as a process this one does not track.
+    if (await isDeviceListed(udid)) {
+      await execFileAsync('adb', ['-s', udid, 'emu', 'kill'], { timeout: QUERY_TIMEOUT_MS });
+    }
     return;
   }
   try {

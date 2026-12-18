@@ -45,3 +45,17 @@ test('spawns Appium with the bundled ffmpeg folder at the end of PATH', async ()
   expect(entries.at(-1)).toBe(path.dirname(ffmpegInstaller.path));
   expect(Object.keys(env).filter((key) => key.toUpperCase() === 'PATH')).toHaveLength(1);
 });
+
+test('runs Appium with Node warning on unhandled rejections instead of exiting', async () => {
+  vi.spyOn(console, 'log').mockImplementation(() => {});
+  spawn.mockImplementation(() => readyProcess());
+
+  await startAppiumServer(47299);
+
+  const [command, args] = spawn.mock.calls[0]! as [string, string[]];
+  expect(command).toBe(process.execPath);
+  const flag = args.indexOf('--unhandled-rejections=warn');
+  expect(flag).toBeGreaterThanOrEqual(0);
+  expect(flag).toBeLessThan(args.indexOf('--port'));
+  expect(args[flag + 1]).toMatch(/appium/);
+});

@@ -162,8 +162,12 @@ test('spawns Appium with this Node binary, not through npx, so signals reach it'
   const started = startAppiumServer(4723);
   const proc = lastSpawned();
   expect(proc.command).toBe(process.execPath);
-  expect(proc.args[0]).toBe(resolveAppiumEntry());
-  expect(proc.args.slice(1, 3)).toEqual(['--port', '4723']);
+  expect(proc.args.slice(0, 4)).toEqual([
+    '--unhandled-rejections=warn',
+    resolveAppiumEntry(),
+    '--port',
+    '4723',
+  ]);
   proc.stdout.emit('data', Buffer.from(READY));
   await expect(started).resolves.toBe(proc);
 });

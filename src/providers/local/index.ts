@@ -23,6 +23,7 @@ import {
   getSlotCapabilities,
   mergeCapabilities,
 } from '../slots';
+import { ensureAndroidDeviceResponsive, findOnlyAndroidSerial } from '../emulator/health';
 
 export class LocalDeviceProvider implements DeviceProvider {
   sessionId?: string;
@@ -67,6 +68,16 @@ export class LocalDeviceProvider implements DeviceProvider {
         `Appium server on port ${config.port} is not responding. The shared server started by ` +
           'globalSetup may have crashed; check the Appium logs above.',
       );
+    }
+    if (this.project.use.platform == Platform.ANDROID) {
+      const entry = getDeviceEntryForSlot(this.project.use.device as LocalDeviceConfig, this.slot);
+      const udid = entry?.udid ?? (await findOnlyAndroidSerial());
+      if (udid) {
+        await ensureAndroidDeviceResponsive(udid, {
+          avd: entry?.avd,
+          emulatorArgs: entry?.emulatorArgs,
+        });
+      }
     }
     const WebDriver = (await import('webdriver')).default;
     const webDriverClient = await WebDriver.newSession(config);

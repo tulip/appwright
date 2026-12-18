@@ -427,6 +427,14 @@ export type DeviceEntry = {
    * at the end of the run; emulators that were already running are left alone.
    */
   avd?: string;
+
+  /**
+   * **Emulator provider, Android only**: extra `emulator` flags, after `-avd <avd> -port <port>`,
+   * e.g. `['-no-window', '-no-snapshot', '-gpu', 'swiftshader_indirect']`. Used when Appwright
+   * boots this emulator and when it restarts one that stopped answering adb. If the emulator
+   * is started outside Appwright, list the flags it was started with, so a restart matches it.
+   */
+  emulatorArgs?: string[];
 };
 
 /**

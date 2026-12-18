@@ -240,6 +240,10 @@ Each entry in `devices` has:
 - `avd` (optional, `emulator` provider, Android only): the AVD name from
   `$ANDROID_HOME/emulator/emulator -list-avds`. Appwright boots this AVD on the port taken from
   `udid` when that emulator is not already running.
+- `emulatorArgs` (optional, `emulator` provider, Android only): extra `emulator` flags, added after
+  `-avd <avd> -port <port>`, for example `["-no-window", "-no-snapshot", "-gpu", "swiftshader_indirect"]`.
+  Used when Appwright boots the emulator, and when it restarts one that stopped answering adb (see
+  below). For an emulator started outside Appwright, list the flags it was started with.
 
 A single `udid` on the device config is still accepted and is shorthand for
 `devices: [{ udid }]`. Leaving both out keeps the old behaviour of picking the only connected
@@ -266,6 +270,18 @@ Rules to keep in mind:
 - Emulators and simulators that Appwright booted for the run are shut down at the end. Emulators
   and simulators that were already running when the run started are left alone.
 - iOS simulators listed by `udid` are booted with `xcrun simctl` if they are not already booted.
+- Before each Android session, Appwright runs `adb shell echo` on the device. If that does not
+  answer within 15 s, it runs `adb reconnect` for that device and tries again. If the device still
+  does not answer, Appwright saves a screenshot of an emulator's display from its console to
+  `appwright-<udid>-screenshots` in the temp folder, so you can see whether Android was frozen.
+  Then, if no other device is connected, it restarts the adb server (`adb kill-server`), which
+  drops every adb forward and reverse rule, and tries again. If an emulator still does not answer,
+  Appwright stops it with `adb emu kill` (the emulator console answers even when Android itself is
+  hung), boots the same AVD on the same port with `emulatorArgs`, and waits for
+  it to finish booting. The AVD is the entry's `avd`, or the one the emulator console names. The
+  restarted emulator logs to `appwright-<udid>.log` in the temp folder, and it keeps running after
+  the run unless Appwright booted the original. Physical devices are never restarted: the session
+  fails with an error saying the device does not answer adb.
 
 ### Example: two Android emulators
 
