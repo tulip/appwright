@@ -271,9 +271,13 @@ Rules to keep in mind:
   and simulators that were already running when the run started are left alone.
 - iOS simulators listed by `udid` are booted with `xcrun simctl` if they are not already booted.
 - Before each Android session, Appwright runs `adb shell echo` on the device. If that does not
-  answer within 15 s, it runs `adb reconnect` for that device and tries again. If an emulator still
-  does not answer, Appwright stops it with `adb emu kill` (the emulator console answers even when
-  Android itself is hung), boots the same AVD on the same port with `emulatorArgs`, and waits for
+  answer within 15 s, it runs `adb reconnect` for that device and tries again. If the device still
+  does not answer, Appwright saves a screenshot of an emulator's display from its console to
+  `appwright-<udid>-screenshots` in the temp folder, so you can see whether Android was frozen.
+  Then, if no other device is connected, it restarts the adb server (`adb kill-server`), which
+  drops every adb forward and reverse rule, and tries again. If an emulator still does not answer,
+  Appwright stops it with `adb emu kill` (the emulator console answers even when Android itself is
+  hung), boots the same AVD on the same port with `emulatorArgs`, and waits for
   it to finish booting. The AVD is the entry's `avd`, or the one the emulator console names. The
   restarted emulator logs to `appwright-<udid>.log` in the temp folder, and it keeps running after
   the run unless Appwright booted the original. Physical devices are never restarted: the session

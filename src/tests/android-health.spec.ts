@@ -1,3 +1,4 @@
+import os from 'os';
 import path from 'path';
 
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
@@ -98,6 +99,89 @@ test('a device that answers again after adb reconnect is not restarted', async (
   expect(state.spawned).toHaveLength(0);
 });
 
+test('a device that answers again after an adb server restart is not restarted', async () => {
+  let serverRestarted = false;
+  adb((args) => {
+    if (args[0] === 'start-server') {
+      serverRestarted = true;
+    }
+    if (args[0] === 'devices') {
+      return { stdout: 'List of devices attached\nemulator-5554\toffline\n' };
+    }
+    if (args.includes('shell')) {
+      return serverRestarted ? { stdout: 'appwright-adb-ok' } : timedOut();
+    }
+    return { stdout: '' };
+  });
+
+  await ensureAndroidDeviceResponsive('emulator-5554');
+
+  const screenshotDir = path.join(os.tmpdir(), 'appwright-emulator-5554-screenshots');
+  expect(adbCalls()).toEqual([
+    '-s emulator-5554 shell echo appwright-adb-ok',
+    '-s emulator-5554 reconnect',
+    '-s emulator-5554 wait-for-device',
+    '-s emulator-5554 shell echo appwright-adb-ok',
+    `-s emulator-5554 emu screenrecord screenshot ${screenshotDir}`,
+    'devices',
+    'kill-server',
+    'start-server',
+    '-s emulator-5554 wait-for-device',
+    '-s emulator-5554 shell echo appwright-adb-ok',
+  ]);
+  expect(state.spawned).toHaveLength(0);
+});
+
+test('the adb server is not restarted while another device is connected', async () => {
+  let killed = false;
+  adb((args) => {
+    const command = args.slice(2).join(' ');
+    if (command === 'emu kill') {
+      killed = true;
+    }
+    if (args[0] === 'devices') {
+      return {
+        stdout:
+          'List of devices attached\nR5CT1234\tdevice\n' +
+          (killed ? '' : 'emulator-5554\tdevice\n'),
+      };
+    }
+    if (command === 'shell getprop sys.boot_completed') {
+      return { stdout: '1' };
+    }
+    if (command.startsWith('shell echo')) {
+      return state.spawned.length > 0 ? { stdout: 'appwright-adb-ok' } : timedOut();
+    }
+    return { stdout: '' };
+  });
+
+  await ensureAndroidDeviceResponsive('emulator-5554', { avd: 'Pixel' });
+
+  expect(adbCalls()).not.toContain('kill-server');
+  expect(adbCalls()).toContain('-s emulator-5554 emu kill');
+  expect(state.spawned).toHaveLength(1);
+});
+
+test('a failed console screenshot does not stop the recovery', async () => {
+  let serverRestarted = false;
+  adb((args) => {
+    if (args.includes('screenrecord')) {
+      return timedOut();
+    }
+    if (args[0] === 'start-server') {
+      serverRestarted = true;
+    }
+    if (args.includes('shell')) {
+      return serverRestarted ? { stdout: 'appwright-adb-ok' } : timedOut();
+    }
+    return { stdout: 'List of devices attached\n' };
+  });
+
+  await ensureAndroidDeviceResponsive('emulator-5554');
+
+  expect(adbCalls()).toContain('kill-server');
+});
+
 test('a hung emulator is killed through its console and booted again with its flags', async () => {
   let killed = false;
   adb((args) => {
@@ -164,7 +248,8 @@ test('a physical device that stays unresponsive fails without a restart', async 
   await expect(ensureAndroidDeviceResponsive('R5CT1234')).rejects.toThrow(
     /"R5CT1234" does not answer adb shell, even after adb reconnect/,
   );
-  expect(adbCalls()).not.toContain('-s R5CT1234 emu kill');
+  expect(adbCalls()).toContain('kill-server');
+  expect(adbCalls().some((call) => call.includes(' emu '))).toBe(false);
   expect(state.spawned).toHaveLength(0);
 });
 

@@ -12,6 +12,7 @@ const execFileAsync = promisify(execFile);
 
 export const PROBE_TIMEOUT_MS = 15 * 1000;
 const ADB_COMMAND_TIMEOUT_MS = 30 * 1000;
+const SERVER_RESTART_WAIT_MS = 15 * 1000;
 const KILL_TIMEOUT_MS = 45 * 1000;
 const POLL_INTERVAL_MS = 1000;
 const PROBE_TOKEN = 'appwright-adb-ok';
@@ -37,13 +38,17 @@ export async function probeAndroidDevice(
 }
 
 export async function findOnlyAndroidSerial(): Promise<string | undefined> {
+  const serials = await listAndroidSerials();
+  return serials.length === 1 ? serials[0] : undefined;
+}
+
+async function listAndroidSerials(): Promise<string[]> {
   const { stdout } = await execFileAsync('adb', ['devices'], { timeout: ADB_COMMAND_TIMEOUT_MS });
-  const serials = stdout
+  return stdout
     .split('\n')
     .slice(1)
     .map((line) => line.trim().split(/\s+/)[0])
     .filter((serial): serial is string => !!serial);
-  return serials.length === 1 ? serials[0] : undefined;
 }
 
 export async function ensureAndroidDeviceResponsive(
@@ -62,6 +67,15 @@ export async function ensureAndroidDeviceResponsive(
   await runAdbQuietly(['-s', udid, 'wait-for-device']);
   if (await probeAndroidDevice(udid)) {
     logger.log(`Device "${udid}" answers adb shell again after adb reconnect.`);
+    return;
+  }
+
+  if (isEmulatorUdid(udid)) {
+    await saveConsoleScreenshot(udid);
+  }
+
+  if (await restartAdbServer(udid)) {
+    logger.log(`Device "${udid}" answers adb shell again after restarting the adb server.`);
     return;
   }
 
@@ -140,6 +154,42 @@ export async function restartAndroidEmulator(
   logger.log(`Emulator "${udid}" booted again.`);
 }
 
+async function saveConsoleScreenshot(udid: string): Promise<void> {
+  const dir = path.join(os.tmpdir(), `appwright-${udid}-screenshots`);
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    await execFileAsync('adb', ['-s', udid, 'emu', 'screenrecord', 'screenshot', dir], {
+      timeout: ADB_COMMAND_TIMEOUT_MS,
+    });
+    logger.log(`Saved a screenshot of "${udid}" from its emulator console in ${dir}.`);
+  } catch (error) {
+    logger.warn(
+      `Could not take a screenshot of "${udid}" from its emulator console: ` +
+        (error as Error).message,
+    );
+  }
+}
+
+async function restartAdbServer(udid: string): Promise<boolean> {
+  const serials = await listAndroidSerials().catch(() => [udid]);
+  const others = serials.filter((serial) => serial !== udid);
+  if (others.length > 0) {
+    logger.warn(
+      `Not restarting the adb server for "${udid}": it would also disconnect ` +
+        `${others.join(', ')}.`,
+    );
+    return false;
+  }
+
+  logger.warn(
+    `Restarting the adb server for "${udid}"; this drops its adb forward and reverse rules.`,
+  );
+  await runAdbQuietly(['kill-server']);
+  await runAdbQuietly(['start-server']);
+  await runAdbQuietly(['-s', udid, 'wait-for-device'], SERVER_RESTART_WAIT_MS);
+  return probeAndroidDevice(udid);
+}
+
 export async function readAvdName(udid: string): Promise<string | undefined> {
   try {
     const { stdout } = await execFileAsync('adb', ['-s', udid, 'emu', 'avd', 'name'], {
@@ -159,9 +209,9 @@ function isEmulatorUdid(udid: string): boolean {
   return /^emulator-\d+$/.test(udid);
 }
 
-async function runAdbQuietly(args: string[]): Promise<void> {
+async function runAdbQuietly(args: string[], timeoutMs = ADB_COMMAND_TIMEOUT_MS): Promise<void> {
   try {
-    await execFileAsync('adb', args, { timeout: ADB_COMMAND_TIMEOUT_MS });
+    await execFileAsync('adb', args, { timeout: timeoutMs });
   } catch (error) {
     logger.warn(`adb ${args.join(' ')} failed: ${(error as Error).message}`);
   }
